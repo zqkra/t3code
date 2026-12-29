@@ -17072,9 +17072,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } = yield* loadProjectionForCommand(command, ["messages"], {
       messageIds: [run.userMessageId],
     });
+    // captains:hook:stop-preserves-crew
+    const captainCoordinator = yield* Effect.serviceOption(ServerConfig.ServerConfig).pipe(
+      Effect.map(
+        (cfg) =>
+          Option.isSome(cfg) &&
+          getCaptainRegistry(cfg.value.stateDir).findByCoordinatorThreadId(command.threadId) !==
+            null,
+      ),
+    );
     const completionCohortRunId = completionMessage?.delegatedCompletion?.parentRunId ?? run.id;
     const stopRemainingWork = () =>
-      (command.holdQueue === true
+      (command.holdQueue === true && !captainCoordinator
         ? holdStoppedThread({
             command,
             events,
@@ -17132,15 +17141,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.stoppedBy === undefined ? {} : { stoppedBy: command.stoppedBy }),
     };
 
-    // captains:hook:stop-preserves-crew
-    const captainCoordinator = yield* Effect.serviceOption(ServerConfig.ServerConfig).pipe(
-      Effect.map(
-        (cfg) =>
-          Option.isSome(cfg) &&
-          getCaptainRegistry(cfg.value.stateDir).findByCoordinatorThreadId(command.threadId) !==
-            null,
-      ),
-    );
     // Stop and Force stop end an ordinary thread's work; on a Captain coordinator, Stop ends only
     // the Captain's own turn so its delegated crew keeps running independently.
     const keepDelegatedTasks =
@@ -17861,8 +17861,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       });
     }
-    yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
     if (!captainCoordinator) {
+      yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
       yield* cancelIdleOrphans({ command, events, projection });
     }
     yield* stopDelegatedTasks;

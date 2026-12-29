@@ -3843,8 +3843,25 @@ export const layer: Layer.Layer<
                 Number.isFinite(lastDeliveredAtMs) &&
                 lastDeliveredAtMs < promotedAtMs &&
                 (lastInjected === undefined || lastInjected.injectedAtMs < promotedAtMs);
+              const agentsFileStat = coordinator.folderPath
+                ? yield* fileSystem
+                    .stat(path.join(coordinator.folderPath, "AGENTS.md"))
+                    .pipe(Effect.orElseSucceed(() => undefined))
+                : undefined;
+              const agentsMtimeMs =
+                agentsFileStat && Option.isSome(agentsFileStat.mtime)
+                  ? agentsFileStat.mtime.value.getTime()
+                  : Number.NaN;
+              const agentsUpdatedSinceLastDelivered =
+                lastDeliveredTurn !== undefined &&
+                Number.isFinite(agentsMtimeMs) &&
+                Number.isFinite(lastDeliveredAtMs) &&
+                lastDeliveredAtMs < agentsMtimeMs &&
+                (lastInjected === undefined || lastInjected.injectedAtMs < agentsMtimeMs);
               const isFirstTurnForCoordinator =
-                isFirstProviderTurnForSession || promotedSinceLastDelivered;
+                isFirstProviderTurnForSession ||
+                promotedSinceLastDelivered ||
+                agentsUpdatedSinceLastDelivered;
               const parts: Array<string> = [];
               const isInternalReport = providerMessage.text
                 .trimStart()
