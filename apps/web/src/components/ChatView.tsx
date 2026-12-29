@@ -399,6 +399,12 @@ import { ProviderSubagentBar } from "./chat/ProviderSubagentBar";
 import { getTriggerDisplayModelName } from "./chat/providerIconUtils";
 import { resolveScrollToEndClearance } from "./composerFooterLayout";
 import { ChatHeader } from "./chat/ChatHeader";
+// captains:hook:chatview-import
+import { CaptainQueuedMessages } from "../captains/CaptainQueuedMessages";
+import { CaptainEmptyHero } from "../captains/CaptainEmptyHero";
+import { CaptainRunningDock } from "../captains/CaptainRunningDock";
+import { shouldSkipSteerForCaptain } from "../captains/captainSendHook";
+import { findCaptainByDraft, useCaptainStore } from "../captains/captainStore";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
 import { useOpenSurfaceInMainView } from "../hooks/useOpenSurfaceInMainView";
@@ -1832,11 +1838,25 @@ export default function ChatView(props: ChatViewProps) {
     steerableUnlessStopped ? routeThreadDetailRef : null,
     selectStopRequestedRunIds,
   );
-  const canSteer = threadCanSteer(serverProjection, {
-    ...steerInput,
-    stopRequested:
-      steerInput.activeRunId != null && stopRequestedRunIds.includes(steerInput.activeRunId),
+  // captains:hook:chatview-captain
+  const activeCaptain = useCaptainStore((state) => {
+    if (routeThreadRef) {
+      const byThread = state.profiles.find(
+        (profile) =>
+          profile.coordinatorThreadId === routeThreadRef.threadId &&
+          (!profile.environmentId || profile.environmentId === routeThreadRef.environmentId),
+      );
+      if (byThread) return byThread;
+    }
+    return draftId ? (findCaptainByDraft(state.profiles, draftId) ?? null) : null;
   });
+  const canSteer =
+    !shouldSkipSteerForCaptain(activeCaptain) &&
+    threadCanSteer(serverProjection, {
+      ...steerInput,
+      stopRequested:
+        steerInput.activeRunId != null && stopRequestedRunIds.includes(steerInput.activeRunId),
+    });
   const isWorking = deriveTimelineWorking({
     phase,
     isSendBusy,
@@ -2749,6 +2769,7 @@ export default function ChatView(props: ChatViewProps) {
   });
   const showComposerContextStrip =
     !embedded &&
+    activeCaptain === null &&
     shouldShowComposerContextStrip({
       isDraftHeroState,
       persistInActiveThreads: settings.persistComposerContextStrip,
@@ -2756,6 +2777,8 @@ export default function ChatView(props: ChatViewProps) {
       workspaceModesOffered,
       showEnvironmentIndicator: showComposerEnvironmentIndicator,
     });
+  const draftLocation =
+    isDraftHeroState && showComposerContextStrip && !activeProjectIsScratch && !isMobileViewport;
   const rememberedWorktreeRepositories = useRememberedWorktreeRepositories(activeProject ?? null);
   const sendEnvMode = resolveSendEnvMode({
     requestedEnvMode: envMode,
@@ -2947,6 +2970,7 @@ export default function ChatView(props: ChatViewProps) {
     onDiffPanelOpen,
   });
   const pullRequestSurfaceAvailable = supportsPullRequests && pullRequestPanelTarget !== null;
+  const runIsLive = (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting";
   const {
     acknowledgeActiveThreadWoke,
     activeBranchMismatchKey,
@@ -2983,7 +3007,7 @@ export default function ChatView(props: ChatViewProps) {
     runtimeMode,
     isWorking,
     // A waiting run is checkpoint drain; Stop there reaches its background work.
-    runIsLive: (isWorking && activeRuntime?.status !== "waiting") || phase === "connecting",
+    runIsLive,
     pendingBackgroundTasks,
     turnItems: backgroundWorkTurnItems,
     activePendingApproval,
@@ -3437,6 +3461,7 @@ export default function ChatView(props: ChatViewProps) {
         if (next) onEnvironmentChangeStable(next.environmentId);
       },
       "thread.steerQueuedMessage": ({ event }) => {
+        if (activeCaptain !== null) return false;
         if (event.isComposing || event.keyCode === 229) return false;
         // Leave Ctrl+Enter to dictation submission on non-Mac platforms.
         if (
@@ -3453,6 +3478,7 @@ export default function ChatView(props: ChatViewProps) {
         return steerNextQueuedMessage(event.repeat);
       },
       "thread.editQueuedMessage": ({ event }) =>
+        activeCaptain === null &&
         routeKind !== "draft" &&
         composerRef.current?.isCaretAtStart() === true &&
         queuedRunsControlRef.current?.editLatest(event.repeat) === true,
@@ -3946,7 +3972,9 @@ export default function ChatView(props: ChatViewProps) {
   ]);
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
-  const hasThreadNow = attentionNow !== null || workNow !== null || goalNow !== null;
+  // The Captain dock owns worker status. Keep questions, approvals and goals in the footer.
+  const visibleWorkNow = activeCaptain === null ? workNow : null;
+  const hasThreadNow = attentionNow !== null || visibleWorkNow !== null || goalNow !== null;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
@@ -3963,7 +3991,7 @@ export default function ChatView(props: ChatViewProps) {
   const scrollToEndSummary =
     [
       childInputNow?.waitingLabel ?? null,
-      queuedRunCount === 0
+      activeCaptain !== null || queuedRunCount === 0
         ? null
         : gt`${plural(
             { count: queuedRunCount },
@@ -3993,7 +4021,12 @@ export default function ChatView(props: ChatViewProps) {
             <PendingMergeBackRow />
           </div>
         ) : null}
-        <ThreadNow key={routeThreadKey} attention={attentionNow} work={workNow} goal={goalNow} />
+        <ThreadNow
+          key={routeThreadKey}
+          attention={attentionNow}
+          work={visibleWorkNow}
+          goal={goalNow}
+        />
         {threadStatusLine}
         {pendingGuestMessageCount > 0 && isServerThread && activeThread ? (
           <GuestPendingMessages
@@ -4002,7 +4035,21 @@ export default function ChatView(props: ChatViewProps) {
             onFileOpen={openFileAttachmentStable}
           />
         ) : null}
-        {hasQueuedTurns ? queuedRunsControl : null}
+        {/* captains:hook:chatview-queued-messages */}
+        {hasQueuedTurns && activeCaptain !== null && activeThreadId !== null ? (
+          <CaptainQueuedMessages
+            environmentId={environmentId}
+            projection={serverProjection}
+            committedIds={committedServerMessageIds}
+            optimisticMessages={optimisticUserMessages}
+            handoff={optimisticState.handoff}
+            markdownCwd={gitCwd ?? undefined}
+            skills={timelineSkills}
+            onImageExpand={onExpandTimelineImageStable}
+          />
+        ) : hasQueuedTurns ? (
+          queuedRunsControl
+        ) : null}
         {missingWorkspace !== null && activeThreadRef !== null ? (
           <MissingWorkspaceWarning
             thread={activeThreadRef}
@@ -4238,6 +4285,7 @@ export default function ChatView(props: ChatViewProps) {
             {!rightPanelControlsAtRoot && !rightPanelControlsInPanel ? panelLayoutControls : null}
             {inlineRightPanelOwnsTitleBar ? threadPanelHeaderControl : null}
             <ChatHeader
+              captain={activeCaptain}
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}
@@ -4317,6 +4365,10 @@ export default function ChatView(props: ChatViewProps) {
             >
               <ThreadWorkspaceMutationIdProvider workspace={threadWorkspace}>
                 <ThreadTimeline
+                  captainChat={activeCaptain !== null}
+                  captainQueueInFooter={
+                    activeCaptain !== null && hasQueuedTurns && activeThreadId !== null
+                  }
                   turnNavigationRef={turnNavigationRef}
                   pendingApprovals={pendingApprovals}
                   heldApprovalRequestIds={heldApprovalRequestIds}
@@ -4479,11 +4531,15 @@ export default function ChatView(props: ChatViewProps) {
                             : undefined
                         }
                       >
-                        <DraftHeroHeadline
-                          draftId={draftId}
-                          activeProjectRef={activeProjectRef}
-                          activeProjectTitle={activeProject?.title ?? null}
-                        />
+                        {activeCaptain ? (
+                          <CaptainEmptyHero captain={activeCaptain} />
+                        ) : (
+                          <DraftHeroHeadline
+                            draftId={draftId}
+                            activeProjectRef={activeProjectRef}
+                            activeProjectTitle={activeProject?.title ?? null}
+                          />
+                        )}
                       </div>
                     </div>
                   ) : null}
@@ -4500,6 +4556,20 @@ export default function ChatView(props: ChatViewProps) {
                       threadRef={activeThreadRef}
                       onOpenThread={onOpenRelatedThreadStable}
                     />
+                    {/* captains:hook:chatview-running-dock */}
+                    {composerMounted ? (
+                      <CaptainRunningDock
+                        threadRef={routeThreadRef}
+                        captain={activeCaptain}
+                        tasks={pendingBackgroundTasks.filter(
+                          (task) => task.kind !== "subagent" && task.needsUserAction !== true,
+                        )}
+                        turnItems={backgroundWorkTurnItems}
+                        onStopBackgroundWork={
+                          activeThread && canOperateThread && !runIsLive ? onInterruptStable : null
+                        }
+                      />
+                    ) : null}
                     <div className="relative">
                       <ComposerSurface.Shell contextRow={showComposerContextStrip}>
                         <ComposerSurface.Host

@@ -51,7 +51,7 @@ import {
   AuthFilesystemReadScope,
 } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { ScopedProjectRef } from "@t3tools/contracts/environment";
+import type { ScopedProjectRef, ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { FilesystemBrowseResult } from "@t3tools/contracts/filesystem";
 import { type DesktopWslState, PRIMARY_LOCAL_ENVIRONMENT_ID } from "@t3tools/contracts/ipc";
 import type { Project } from "@t3tools/contracts/project";
@@ -170,6 +170,7 @@ import {
   threadHasStarted,
 } from "../lib/chatThreadActions";
 import { readNewThreadProjectRef } from "../lib/newThreadProject";
+import { useCaptainInternalThreadKeys } from "../captains/captainStore";
 import {
   appendBrowsePathSegment,
   findProjectByPath,
@@ -354,6 +355,25 @@ function CommandPalettePopupMountMarker() {
   return null;
 }
 
+function isCaptainOwnedPaletteThreadItem(
+  item: { readonly value: string; readonly threadRef?: ScopedThreadRef | undefined },
+  ownedThreadKeys: ReadonlySet<string>,
+): boolean {
+  if (ownedThreadKeys.size === 0) return false;
+  const ref = item.threadRef;
+  if (ref !== undefined) {
+    const scoped = scopedThreadKey(scopeThreadRef(ref.environmentId, ref.threadId));
+    return ownedThreadKeys.has(scoped) || ownedThreadKeys.has(ref.threadId);
+  }
+  if (!item.value.startsWith("thread:")) return false;
+  const rest = item.value.slice("thread:".length);
+  const separator = rest.indexOf(":");
+  if (separator <= 0) return ownedThreadKeys.has(rest);
+  const environmentId = rest.slice(0, separator);
+  const threadId = rest.slice(separator + 1);
+  return ownedThreadKeys.has(`${environmentId}:${threadId}`) || ownedThreadKeys.has(threadId);
+}
+
 export function CommandPaletteDialog(props: {
   readonly mode: SearchOverlayMode;
   readonly session: number;
@@ -458,6 +478,17 @@ function OpenCommandPaletteDialog(props: {
   const linkedThreadSearch = initialSearch.linkedThreadSearch;
   // Rows were captured when the palette opened; drop any hidden since then.
   const hiddenKeys = useHiddenThreadKeys();
+  // captains:hook:command-palette-filter
+  const captainOwnedThreadKeys = useCaptainInternalThreadKeys();
+  const isCaptainOwnedThreadShell = (thread: {
+    readonly environmentId: EnvironmentId;
+    readonly id: ScopedThreadRef["threadId"];
+  }): boolean =>
+    captainOwnedThreadKeys.size > 0 &&
+    (captainOwnedThreadKeys.has(
+      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+    ) ||
+      captainOwnedThreadKeys.has(thread.id));
   const linkedEnvironmentId = linkedThreadSearch?.linkedThreads?.environmentId ?? null;
   const hidingAnywhere = useAnyEnvironmentHiding();
   const linkedThreadRefs = useEnvironmentThreadRefs(linkedEnvironmentId);
@@ -1028,7 +1059,10 @@ function OpenCommandPaletteDialog(props: {
     const now = new Date().toISOString();
     // Exclude subagents, delegated tasks, side chats, workflow steps, and departed copies so opening a project lands on a top-level thread.
     const openableThreads = filterSearchableThreads(readVisibleThreadShells()).filter(
-      (thread) => thread.settledOverride !== "settled" && !effectiveSnoozed(thread, { now }),
+      (thread) =>
+        thread.settledOverride !== "settled" &&
+        !effectiveSnoozed(thread, { now }) &&
+        !isCaptainOwnedThreadShell(thread),
     );
     const latestThread = groupedProjectKeys
       ? (sortThreads(
@@ -1110,9 +1144,9 @@ function OpenCommandPaletteDialog(props: {
   );
 
   const {
-    threadItems: allThreadItems,
-    threadMessageItems,
-    leadingMessageValue,
+    threadItems: rawAllThreadItems,
+    threadMessageItems: rawThreadMessageItems,
+    leadingMessageValue: rawLeadingMessageValue,
     now: searchNow,
     isSearchPending: isThreadSearchPending,
     isSearchFailed: isThreadSearchFailed,
@@ -1122,6 +1156,18 @@ function OpenCommandPaletteDialog(props: {
     hasInteractedWithResults:
       threadSearchQuery.length > 0 && interactedSearchQuery === threadSearchQuery,
   });
+  const allThreadItems = rawAllThreadItems.filter(
+    (item) => !isCaptainOwnedPaletteThreadItem(item, captainOwnedThreadKeys),
+  );
+  const threadMessageItems = rawThreadMessageItems.filter(
+    (item) => !isCaptainOwnedPaletteThreadItem(item, captainOwnedThreadKeys),
+  );
+  const leadingMessageValue =
+    rawLeadingMessageValue !== null &&
+    rawLeadingMessageValue !== undefined &&
+    threadMessageItems.some((item) => item.value === rawLeadingMessageValue)
+      ? rawLeadingMessageValue
+      : null;
   // Recent means used recently: written in or opened, whichever is later. The
   // open thread would always lead that list, so it is left out.
   const activeThreadValue = activeThread
@@ -2224,6 +2270,8 @@ function OpenCommandPaletteDialog(props: {
                 },
               },
               messages,
+            ).filter(
+              (item) => !isCaptainOwnedPaletteThreadItem(item, captainOwnedThreadKeys),
             )
           : allThreadItems,
       threadMessageItems: isLinkedThreadSearch ? [] : threadMessageItems,
@@ -2398,7 +2446,9 @@ function OpenCommandPaletteDialog(props: {
       }
       const latestThread = getLatestThreadForProject(
         filterSearchableThreads(readVisibleThreadShells()).filter(
-          (thread) => thread.environmentId === existing.environmentId,
+          (thread) =>
+            thread.environmentId === existing.environmentId &&
+            !isCaptainOwnedThreadShell(thread),
         ),
         existing.id,
         clientSettings.sidebarThreadSortOrder,

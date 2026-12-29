@@ -26,6 +26,7 @@ export function ThreadTimeline({
   activeThreadKey,
   syncing,
   detailLoading,
+  captainChat = false,
   ...timelineProps
 }: Omit<ComponentProps<typeof MessagesTimeline>, "timelineEntries"> & {
   /** Null until the thread's detail may load; see resolveThreadDetailRef. */
@@ -66,7 +67,12 @@ export function ThreadTimeline({
   }, [activeThreadKey, detailLoading, entries]);
   return (
     <FileLinkOpenerContext value={openFileLinkFromChat}>
-      <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
+      <MessagesTimeline
+        {...timelineProps}
+        captainChat={captainChat}
+        syncing={syncing}
+        timelineEntries={displayedEntries}
+      />
     </FileLinkOpenerContext>
   );
 }

@@ -53,6 +53,10 @@ import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+// captains:hook:chatheader-import
+import { CaptainChatHeader } from "../../captains/CaptainChatHeader";
+import { useCaptainStore } from "../../captains/captainStore";
+import type { CaptainProfile } from "../../captains/captainTypes";
 
 interface ChatHeaderProps {
   activeThreadEnvironmentId: EnvironmentId;
@@ -74,6 +78,7 @@ interface ChatHeaderProps {
   onNewThreadInProject?: (() => void) | undefined;
   onOpenProjectSettings?: (() => void) | undefined;
   onFindInThread?: ((threadRef: ScopedThreadRef) => void) | undefined;
+  captain?: CaptainProfile | null | undefined;
 }
 
 function resolveRenameCommit(input: {
@@ -102,6 +107,7 @@ export const ChatHeader = memo(function ChatHeader({
   onNewThreadInProject,
   onOpenProjectSettings,
   onFindInThread,
+  captain,
 }: ChatHeaderProps) {
   const gt = useGT();
   const m = useMessages();
@@ -114,6 +120,8 @@ export const ChatHeader = memo(function ChatHeader({
     : undefined;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const interfaceFont = useClientSettings((settings) => settings.fontFamilySans);
+  const captainsHydrated = useCaptainStore((state) => state.hydrated);
+  const resolvingCaptain = isServerThread && captain === null && !captainsHydrated;
   const breadcrumbContainerRef = useRef<HTMLDivElement>(null);
   const [collapseParentTitle, setCollapseParentTitle] = useState(false);
   const activeThreadRef = scopeThreadRef(activeThreadEnvironmentId, activeThreadId);
@@ -187,6 +195,7 @@ export const ChatHeader = memo(function ChatHeader({
     };
   }, [
     // Title, font and rename changes resize the breadcrumb text without resizing the list, so it re-measures.
+    resolvingCaptain,
     activeProjectName,
     activeThreadTitle,
     originTitle,
@@ -302,6 +311,31 @@ export const ChatHeader = memo(function ChatHeader({
       closeRename();
     }
   };
+  const headerClassName = cn(
+    "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
+    rightPanelOpen ? "pr-10" : "pr-24",
+  );
+  // captains:hook:chatheader-render
+  const captainHeader = (
+    <CaptainChatHeader
+      captain={captain ?? null}
+      threadRef={isServerThread ? activeThreadRef : null}
+      projectId={activeProject?.id ?? null}
+      projectTitle={activeProjectName ?? null}
+    />
+  );
+  const shareIndicator = isServerThread ? (
+    <GuestShareIndicator threadRef={activeThreadRef} />
+  ) : null;
+  // On a fresh client the coordinator title can arrive before its Captain profile.
+  if (captain || resolvingCaptain) {
+    return (
+      <div className={headerClassName}>
+        {captain && captainHeader}
+        {shareIndicator}
+      </div>
+    );
+  }
   const projectLabel = activeProject ? (
     <>
       <ProjectFavicon
@@ -320,10 +354,7 @@ export const ChatHeader = memo(function ChatHeader({
   return (
     <div
       ref={breadcrumbContainerRef}
-      className={cn(
-        "flex min-w-0 flex-1 items-center gap-2 sm:gap-3",
-        rightPanelOpen ? "pr-10" : "pr-24",
-      )}
+      className={headerClassName}
       onContextMenu={handleHeaderContextMenu}
     >
       <WorkspaceBreadcrumb
@@ -485,7 +516,8 @@ export const ChatHeader = memo(function ChatHeader({
           ) : null}
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
-      {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {captainHeader}
+      {shareIndicator}
     </div>
   );
 });

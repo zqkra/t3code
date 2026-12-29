@@ -1,5 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
-import { scopedProjectKey, scopeProjectRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedProjectKey,
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import { filterSearchableThreads } from "@t3tools/client-runtime/state/thread-search";
 import {
@@ -19,6 +24,7 @@ import { CheckIcon, MessageSquareIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
 import { useState } from "react";
 
+import { useCaptainOwnedThreadKeys } from "../captains/captainStore";
 import { useProjects } from "~/state/entities";
 import { useConnectedEnvironmentIds, useEnvironmentLabel } from "~/state/environments";
 import { useThreadSearch } from "~/state/queries";
@@ -109,7 +115,18 @@ export function ThreadLinkPicker({
   onSelect: (threadId: ThreadId) => void;
 }) {
   const gt = useGT();
-  const threads = useAtomValue(threadLinkPickerThreadsAtomFamily(environmentId));
+  const listedThreads = useAtomValue(threadLinkPickerThreadsAtomFamily(environmentId));
+  // captains:hook:link-picker-filter
+  const captainOwnedThreadKeys = useCaptainOwnedThreadKeys();
+  const threads =
+    captainOwnedThreadKeys.size === 0
+      ? listedThreads
+      : listedThreads.filter(
+          (thread) =>
+            !captainOwnedThreadKeys.has(
+              scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+            ) && !captainOwnedThreadKeys.has(thread.id),
+        );
   const projects = useProjects();
   const otherEnvironmentIds = useConnectedEnvironmentIds().filter((id) => id !== environmentId);
   const environmentLabel = useEnvironmentLabel(environmentId) ?? gt`this environment`;

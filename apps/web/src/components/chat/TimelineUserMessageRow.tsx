@@ -118,6 +118,13 @@ import {
   writeVideoSize,
 } from "./TimelineUserMessageRow.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+// captains:hook:user-message-import
+import { isHiddenCaptainUserMessage } from "../../captains/CaptainQueuedMessages";
+import {
+  stripCaptainCharterPrefix,
+  stripCaptainPendingUpdatesTail,
+} from "../../captains/captainSendHook";
+import { findCaptainByCoordinatorOrDraft, useCaptainStore } from "../../captains/captainStore";
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
@@ -430,9 +437,34 @@ function UserVideoAttachment({
 
 export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
+  // captains:hook:user-message-hide-internal
+  const isCaptainThread = useCaptainStore((state) =>
+    ctx.threadRef
+      ? findCaptainByCoordinatorOrDraft(
+          state.profiles,
+          ctx.threadRef.threadId,
+          undefined,
+          ctx.threadRef.environmentId,
+        ) !== undefined
+      : false,
+  );
   const item = row.projectedItem?.item;
   const modelSwitch = item?.type === "user_message" ? item.modelSwitch : undefined;
   const note = useModelSwitchNote(ctx.activeThreadEnvironmentId, modelSwitch);
+  if (isCaptainThread && isHiddenCaptainUserMessage(row.message)) {
+    return null;
+  }
+  const visibleRow: typeof row =
+    isCaptainThread && typeof row.message.text === "string"
+      ? (() => {
+          const visibleText = stripCaptainPendingUpdatesTail(
+            stripCaptainCharterPrefix(row.message.text),
+          );
+          return visibleText === row.message.text
+            ? row
+            : { ...row, message: { ...row.message, text: visibleText } };
+        })()
+      : row;
   const specialRow =
     ctx.workflowOpening?.messageId === row.message.id ? (
       <WorkflowOpeningBlock
@@ -457,10 +489,10 @@ export function UserMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mes
           {specialRow}
           {note ? <div className="flex justify-end pe-1 pt-1">{note}</div> : null}
         </>
-      ) : resolveUserMessagePresentation(row.message).attribution === "automation" ? (
-        <AutomationMessageRow row={row} note={note} />
+      ) : resolveUserMessagePresentation(visibleRow.message).attribution === "automation" ? (
+        <AutomationMessageRow row={visibleRow} note={note} />
       ) : (
-        <UserTimelineRow row={row} note={note} />
+        <UserTimelineRow row={visibleRow} note={note} />
       )}
     </>
   );

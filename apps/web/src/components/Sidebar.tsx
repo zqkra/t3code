@@ -86,6 +86,7 @@ import {
   memo,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -277,6 +278,11 @@ import { isSidebarUtilityPage } from "./sidebar/mainAppLocation";
 import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
+// captains:hook:sidebar-import
+import { SidebarCaptainsSection } from "../captains/SidebarCaptainsSection";
+import { useCaptainOwnedThreadKeys } from "../captains/captainStore";
+// captains:hook:sidebar-proactive
+import { CaptainGlobalProactiveBridge } from "../captains/captainProactive";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
 import {
   composerDraftHasUserContent,
@@ -1475,6 +1481,20 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     },
   );
 
+  // captains:hook:sidebar-hide-captains
+  const captainOwnedThreadKeys = useCaptainOwnedThreadKeys();
+  const visibleListedThreads = useMemo(
+    () =>
+      captainOwnedThreadKeys.size === 0
+        ? listedThreads
+        : listedThreads.filter(
+            (thread) =>
+              !captainOwnedThreadKeys.has(threadShellKey(thread)) &&
+              !captainOwnedThreadKeys.has(thread.id),
+          ),
+    [listedThreads, captainOwnedThreadKeys],
+  );
+
   const {
     pinnedThreads,
     draggableThreadKeys,
@@ -1518,7 +1538,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     serverConfigs,
     connectedEnvironmentIds,
     optimisticDrop,
-    threads: listedThreads,
+    threads: visibleListedThreads,
     delegatedUnderParent,
     routeRowThreadKey,
     departingThreadKey,
@@ -3814,6 +3834,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               if (showRecentSearches) clearSearchHighlight();
             }}
           >
+            {/* captains:hook:sidebar-roster */}
+            <SidebarCaptainsSection />
+            {/* captains:hook:sidebar-proactive */}
+            <CaptainGlobalProactiveBridge />
             <SidebarThreadHeader
               hasProjects={projects.length > 0 || excludedIds.length > 0}
               projectScope={

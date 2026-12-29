@@ -37,16 +37,39 @@ import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
 import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+// captains:hook:timeline-assistant-import
+import {
+  isSilentCaptainReply,
+  isStreamingSilentCaptainReply,
+} from "../../captains/captainSendHook";
+import { findCaptainByCoordinatorOrDraft, useCaptainStore } from "../../captains/captainStore";
 
 export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" }> }) {
   const ctx = use(TimelineRowCtx);
   const gt = useGT();
+  // captains:hook:timeline-assistant-captain
+  const activeCaptain = useCaptainStore((state) =>
+    ctx.threadRef
+      ? findCaptainByCoordinatorOrDraft(
+          state.profiles,
+          ctx.threadRef.threadId,
+          undefined,
+          ctx.threadRef.environmentId,
+        ) ?? null
+      : null,
+  );
   // The timeline holds a streaming message's row while only its text grows.
   const liveText = useAssistantMessageText(
     row.message.streaming ? ctx.threadRef : null,
     row.projectedItem?.item.id,
   );
   const text = liveText ?? row.message.text;
+  if (
+    activeCaptain &&
+    (row.message.streaming ? isStreamingSilentCaptainReply(text) : isSilentCaptainReply(text))
+  ) {
+    return null;
+  }
   const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
   const emptyResponse = !row.message.streaming && text.trim().length === 0;
   const messageText = emptyResponse && !row.suppressEmptyResponse ? gt`(empty response)` : text;

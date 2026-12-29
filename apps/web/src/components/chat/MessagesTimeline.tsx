@@ -71,6 +71,7 @@ import {
   useEffectEvent,
   useId,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
   type ComponentRef,
@@ -169,6 +170,12 @@ import {
   McpAppTimelineRow,
 } from "./TimelineAssistantRows";
 import { V2EventTimelineRow } from "./TimelineV2EventRow";
+// captains:hook:timeline-filter-import
+import { isHiddenCaptainUserMessage } from "../../captains/CaptainQueuedMessages";
+import {
+  isSilentCaptainReply,
+  isStreamingSilentCaptainReply,
+} from "../../captains/captainSendHook";
 import {
   lastUserMessageRowIndex,
   resolveTimelineOpeningTarget,
@@ -275,6 +282,8 @@ export interface MessagesTimelineHistoryControls {
 }
 
 interface MessagesTimelineProps {
+  captainChat?: boolean;
+  captainQueueInFooter?: boolean;
   pendingApprovals?: ReadonlyArray<PendingApproval>;
   heldApprovalRequestIds?: ReadonlySet<string> | undefined;
   respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
@@ -401,6 +410,31 @@ export interface TimelineTurnNavigation {
   step(direction: "previous" | "next"): boolean;
 }
 
+const captainRestartNotice =
+  /server shut down|restarted and resumed|restarted and stopped background work|agent runtime exited and stopped background work/i;
+
+const captainStopNotice =
+  /^\s*(?:(?:run|turn) interrupted(?:[.:,\s]+stopped by user)?|stopped by user|interrupted)[.!]?\s*$/i;
+
+function isCaptainInternalNotice(item: OrchestrationV2TurnItem | undefined): boolean {
+  switch (item?.type) {
+    case "error":
+      return captainRestartNotice.test(item.failure.message);
+    case "run_interrupt_result":
+      return !item.message.trim() || captainStopNotice.test(item.message);
+    case "system_notice":
+      return captainRestartNotice.test(item.message) || captainStopNotice.test(item.message);
+    case "notification":
+      return (
+        captainRestartNotice.test(item.summary) ||
+        captainRestartNotice.test(item.detail ?? "") ||
+        captainStopNotice.test(`${item.summary} ${item.detail ?? ""}`)
+      );
+    default:
+      return false;
+  }
+}
+
 export function MessagesTimeline(props: MessagesTimelineProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Speech follows the displayed thread rather than the lifetime of virtualized message rows.
   useEffect(
@@ -424,6 +458,8 @@ export function MessagesTimeline(props: MessagesTimelineProps) {
 }
 
 const ConversationTimeline = memo(function ConversationTimeline({
+  captainChat = false,
+  captainQueueInFooter = false,
   pendingApprovals = EMPTY_PENDING_APPROVALS,
   heldApprovalRequestIds,
   respondingRequestIds = EMPTY_RESPONDING_REQUEST_IDS,
@@ -665,8 +701,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const screenReaderAnnouncements = useClientSettings(
     (settings) => settings.screenReaderAnnouncements,
   );
-  const toolCallVisibility =
-    findActive && preferredToolCallVisibility === "zen" ? "hideAll" : preferredToolCallVisibility;
+  // Captain filtering needs live entries even when the desktop hides tool calls.
+  const toolCallVisibility = captainChat
+    ? "showAll"
+    : findActive && preferredToolCallVisibility === "zen"
+      ? "hideAll"
+      : preferredToolCallVisibility;
   const revealedMessageId = citationRequest?.citation.messageId ?? null;
   // Imported turns and post-steer work fold under synthetic keys, not the entries' run ids.
   const findFoldRunIds = findActive
@@ -765,11 +805,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
       ? new Set(paintedExpandedAttemptIds).add(activeFindAttemptId)
       : paintedExpandedAttemptIds;
 
-  const isVisiblePendingApproval = (approval: PendingApproval) =>
-    !heldApprovalRequestIds?.has(approval.requestId);
-  const pendingApprovalRequestIds = new Set(
-    pendingApprovals.filter(isVisiblePendingApproval).map((approval) => approval.requestId),
+  const pendingApprovalRequestIds = useMemo(
+    () =>
+      new Set(
+        pendingApprovals
+          .filter((approval) => !heldApprovalRequestIds?.has(approval.requestId))
+          .map((approval) => approval.requestId),
+      ),
+    [pendingApprovals, heldApprovalRequestIds],
   );
+  const isVisiblePendingApproval = (approval: PendingApproval) =>
+    pendingApprovalRequestIds.has(approval.requestId);
   // The finished run the loaded history starts inside. A folded run's anchor is its start.
   const firstWork = timelineEntries.find((entry) => timelineEntryRunId(entry) !== null);
   const cutOffRunId =
@@ -802,7 +848,109 @@ const ConversationTimeline = memo(function ConversationTimeline({
     foldBackgroundUpdates,
     revealedMessageId,
   });
-  const rows = useStableRows(rawRows, listIdentityKey);
+  // captains:hook:captain-transcript-filter
+  const transcriptRows = useMemo(() => {
+    if (!captainChat) return rawRows;
+    const visible: MessagesTimelineRow[] = [];
+    type Status = Extract<MessagesTimelineRow, { kind: "working" }>;
+    let status: Status | undefined;
+    let runningShell = false;
+    for (const row of rawRows) {
+      switch (row.kind) {
+        case "work-live":
+          if (status && row.active) {
+            const { itemType, toolLifecycleStatus } = row.entry;
+            if (
+              itemType === "command_execution" &&
+              (!toolLifecycleStatus || toolLifecycleStatus === "inProgress")
+            ) {
+              runningShell = true;
+            }
+          }
+          break;
+        case "thinking":
+        case "work-toggle":
+        case "turn-fold":
+        case "attempt-fold":
+        case "viewed-images":
+          break;
+        case "event": {
+          const item = row.projectedItem.item;
+          if (item.type !== "subagent" && !isCaptainInternalNotice(item)) visible.push(row);
+          break;
+        }
+        case "message": {
+          const { role, createdBy, creationSource, text } = row.message;
+          if (role === "user" && isHiddenCaptainUserMessage(row.message)) {
+            break;
+          }
+          if (
+            role === "assistant" &&
+            (row.message.streaming
+              ? isStreamingSilentCaptainReply(text)
+              : isSilentCaptainReply(text))
+          ) {
+            break;
+          }
+          const internal =
+            role === "system" ||
+            createdBy === "system" ||
+            (role === "user" && (createdBy === "agent" || creationSource === "server"));
+          if (!internal || (!captainRestartNotice.test(text) && !captainStopNotice.test(text))) {
+            visible.push(row);
+          }
+          break;
+        }
+        case "working": {
+          const { agents: _agents, ...plain } = row;
+          status = plain;
+          runningShell = false;
+          break;
+        }
+        case "work": {
+          const groupedEntries = row.groupedEntries.filter((entry) => {
+            const item = entry.projectedItem?.item;
+            if (
+              isCaptainInternalNotice(item) ||
+              captainRestartNotice.test(`${entry.label ?? ""} ${entry.detail ?? ""}`)
+            ) {
+              return false;
+            }
+            return (
+              entry.tone === "error" ||
+              entry.sourceActivityKind === "runtime.error" ||
+              entry.itemType === "error" ||
+              entry.questionAnswer !== undefined ||
+              (item?.type === "approval_request" && pendingApprovalRequestIds.has(item.requestId))
+            );
+          });
+          if (groupedEntries.length === row.groupedEntries.length && groupedEntries.length > 0) {
+            visible.push(row);
+          } else if (groupedEntries.length > 0) {
+            const { displayLabel: _label, ...group } = row;
+            visible.push({ ...group, groupedEntries, isExpandedToolGroup: false });
+          }
+          break;
+        }
+        default:
+          visible.push(row);
+      }
+    }
+    if (status) {
+      visible.push({
+        ...status,
+        ...(runningShell ? { waitingLabel: gt`Running command` } : {}),
+      });
+    }
+    return visible;
+  }, [captainChat, rawRows, pendingApprovalRequestIds, gt]);
+  // Keep the native row in the measured footer after the last queued bubble.
+  const tail = captainQueueInFooter ? transcriptRows.at(-1) : null;
+  const queuedStatus = tail?.kind === "working" ? tail : null;
+  const rows = useStableRows(
+    queuedStatus ? transcriptRows.slice(0, -1) : transcriptRows,
+    listIdentityKey,
+  );
   // A long turn can page its user message out; that thread opens at the end like any other.
   const anchorLastUserMessage =
     openAtLastUserMessage &&
@@ -1875,6 +2023,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       </div>
       {gapControls(null)}
       {footer}
+      {queuedStatus ? renderItem({ item: queuedStatus }) : null}
       {unmatchedPendingApprovals.length > 0 ? (
         <TimelineRowCtx value={sharedState}>
           <div className="messages-timeline-row-frame">

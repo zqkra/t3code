@@ -1,0 +1,395 @@
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  hasUnseenCompletion,
+  resolveThreadRequest,
+  type ThreadListStatus,
+} from "@t3tools/client-runtime/state/thread-status";
+import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
+import { useEffect, useMemo, useState } from "react";
+
+import { resolveThreadLastVisitedAt } from "../components/Sidebar.logic";
+import { useUiStateStore } from "../uiStateStore";
+import { CaptainIndicator } from "./CaptainInlineThreadCards";
+import { RelativeTimeLabel } from "../components/sidebar/SidebarThreadRow";
+import { useComposerDraftStore } from "../composerDraftStore";
+import { toastManager } from "../components/ui/toast";
+import { WorkspaceGlyph } from "../components/ui/WorkspaceGlyph";
+import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { cn, isMacPlatform } from "../lib/utils";
+import { useQuietThreadShells } from "../state/entities";
+import { CaptainStudioDialog, useOpenCaptain } from "./CaptainStudioDialog";
+import {
+  buildCaptainInternalThreadRows,
+  classifyCaptainCrewRows,
+  resolveCaptainThreadStatus,
+  resolveWorkerHumanRequest,
+} from "./captainCrewData";
+import {
+  hydrateCaptainStore,
+  openCreateCaptainDialog,
+  openEditCaptainDialog,
+  useCaptainStore,
+  useCaptains,
+} from "./captainStore";
+import type { CaptainProfile } from "./captainTypes";
+import { CompanionAvatar, type CompanionAvatarStatus } from "./companionAvatars";
+
+type QuietThreadShell = ReturnType<typeof useQuietThreadShells>[number];
+
+function shellKey(environmentId: string, id: string) {
+  return environmentId ? environmentId + ":" + id : id;
+}
+
+function indexShells(shells: readonly QuietThreadShell[]) {
+  const byId = new Map<string, QuietThreadShell>();
+  const children = new Map<string, QuietThreadShell[]>();
+  function link(key: string, shell: QuietThreadShell) {
+    const siblings = children.get(key);
+    if (siblings) siblings.push(shell);
+    else children.set(key, [shell]);
+  }
+  for (const shell of shells) {
+    // Legacy profiles have no machine binding. Preserve first-match lookup for them.
+    if (!byId.has(shell.id)) byId.set(shell.id, shell);
+    byId.set(shellKey(shell.environmentId, shell.id), shell);
+    const parent = shell.lineage?.parentThreadId;
+    if (parent) link(shellKey(shell.environmentId, parent), shell);
+    const source = shell.delegatedFrom;
+    if (source) link(shellKey(source.environmentId, source.threadId), shell);
+  }
+  return { byId, children };
+}
+
+// Bound each Captain's lifecycle calculation to its indexed descendants.
+function crewFor(captain: CaptainProfile, index: ReturnType<typeof indexShells>) {
+  const { byId, children } = index;
+  const excluded = new Set([
+    ...(captain.detachedThreadIds ?? []),
+    ...(captain.archivedCoordinatorIds ?? []),
+  ]);
+  const crew = new Set<QuietThreadShell>();
+  const queue: string[] = [];
+  function attach(shell: QuietThreadShell) {
+    const key = shellKey(shell.environmentId, shell.id);
+    if (crew.has(shell) || excluded.has(shell.id) || excluded.has(key)) return;
+    if (shell.id === captain.coordinatorThreadId) return;
+    crew.add(shell);
+    queue.push(key);
+  }
+  const root = captain.coordinatorThreadId;
+  const machine = captain.environmentId || byId.get(root)?.environmentId || "";
+  if (root) queue.push(shellKey(machine, root));
+  for (const id of captain.internalThreadIds) {
+    const key = shellKey(machine, id);
+    if (excluded.has(id) || excluded.has(key)) continue;
+    const shell = byId.get(key) ?? byId.get(id);
+    if (shell) attach(shell);
+    else queue.push(key);
+  }
+  let cursor = 0;
+  for (let depth = 0; depth < 8 && cursor < queue.length; depth++) {
+    const end = queue.length;
+    while (cursor < end) children.get(queue[cursor++]!)?.forEach(attach);
+  }
+  return Array.from(crew);
+}
+
+function isWorking(shell?: QuietThreadShell) {
+  if (!shell) return false;
+  if (shell.remoteWorking || shell.runningSubagentCount) return true;
+  const state = resolveCaptainThreadStatus(shell);
+  return state !== "idle" && state !== "failed" && state !== "completed";
+}
+
+// Only mount the draft subscription while a legacy or optimistic binding is incomplete.
+function RecoverBindings({
+  captains,
+  byId,
+}: {
+  captains: readonly CaptainProfile[];
+  byId: ReadonlyMap<string, QuietThreadShell>;
+}) {
+  const drafts = useComposerDraftStore((state) => state.draftThreadsByThreadKey);
+  useEffect(() => {
+    const entries = new Map<string, [string, string]>();
+    for (const [id, draft] of Object.entries(drafts)) {
+      const entry: [string, string] = [id, draft.environmentId];
+      if (!entries.has(draft.threadId)) entries.set(draft.threadId, entry);
+      entries.set(shellKey(draft.environmentId, draft.threadId), entry);
+    }
+    for (const captain of captains) {
+      const entry = entries.get(shellKey(captain.environmentId, captain.coordinatorThreadId));
+      const environmentId = entry?.[1] ?? byId.get(captain.coordinatorThreadId)?.environmentId;
+      if (!environmentId || (!entry && captain.environmentId)) continue;
+      useCaptainStore.getState().upsertCaptain({
+        ...captain,
+        environmentId,
+        draftId: entry?.[0] ?? captain.draftId,
+      });
+    }
+  }, [captains, byId, drafts]);
+  return null;
+}
+
+export function SidebarCaptainsSection() {
+  const captains = useCaptains();
+  const hydrated = useCaptainStore((state) => state.hydrated);
+  const route = useThreadRouteTarget();
+  const currentDraft = route?.kind === "draft" ? route.draftId : null;
+  const currentThread = useComposerDraftStore((state) =>
+    route?.kind === "draft"
+      ? state.getDraftSession(route.draftId)?.threadId
+      : route?.threadRef.threadId,
+  );
+  const shells = useQuietThreadShells();
+  const openCaptain = useOpenCaptain();
+  const [opening, setOpening] = useState<string | null>(null);
+  const shortcut = isMacPlatform(navigator.platform) ? "⌘⇧K" : "Ctrl+Shift+K";
+
+  useEffect(() => {
+    if (!useCaptainStore.getState().hydrated) void hydrateCaptainStore();
+    function onKeyDown(event: KeyboardEvent) {
+      if (
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.altKey ||
+        !event.shiftKey ||
+        !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== "k"
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat && !useCaptainStore.getState().studioDialog.open) openCreateCaptainDialog();
+    }
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, []);
+
+  const hasCaptains = captains.length > 0;
+  const index = useMemo(() => indexShells(hasCaptains ? shells : []), [hasCaptains, shells]);
+  const unbound = useMemo(
+    () => captains.filter((c) => c.coordinatorThreadId && (!c.environmentId || !c.draftId)),
+    [captains],
+  );
+
+  const crews = useMemo(
+    () =>
+      captains.map((captain) => {
+        const coordinator = index.byId.get(
+          shellKey(captain.environmentId, captain.coordinatorThreadId),
+        );
+        const crew = crewFor(captain, index);
+        const { liveBlockers, activeWorkers } = classifyCaptainCrewRows(
+          buildCaptainInternalThreadRows(captain, crew),
+          coordinator,
+        );
+        return {
+          captain,
+          coordinator,
+          crew,
+          blocker: liveBlockers[0],
+          activeCount: activeWorkers.length,
+        };
+      }),
+    [captains, index],
+  );
+  const visits = useUiStateStore((state) => state.threadLastVisitedAtById);
+  const statuses = useMemo(() => {
+    function visitedAt(shell: QuietThreadShell) {
+      return resolveThreadLastVisitedAt(
+        shell.lastVisitedAt,
+        visits[scopedThreadKey(scopeThreadRef(shell.environmentId, shell.id))],
+      );
+    }
+    const result = new Map<
+      string,
+      {
+        status: CompanionAvatarStatus;
+        indicator: ThreadListStatus | null;
+        unread: boolean;
+        concurrentWork: boolean;
+        running: number;
+        updatedAt: string | null;
+      }
+    >();
+    for (const { captain, coordinator, crew, blocker, activeCount } of crews) {
+      const attention =
+        (coordinator && resolveThreadRequest(coordinator)) ||
+        (blocker && resolveWorkerHumanRequest(blocker));
+      const coordinatorVisit = coordinator && visitedAt(coordinator);
+      const unread =
+        (!!coordinator &&
+          coordinator.latestRun?.status !== "failed" &&
+          hasUnseenCompletion({ ...coordinator, lastVisitedAt: coordinatorVisit })) ||
+        crew.some((shell) => {
+          if (shell.latestRun?.status === "failed") return false;
+          const visit = visitedAt(shell);
+          // Opening either the Captain or the worker acknowledges its result.
+          const lastVisitedAt =
+            coordinatorVisit && (!visit || Date.parse(coordinatorVisit) > Date.parse(visit))
+              ? coordinatorVisit
+              : visit;
+          return hasUnseenCompletion({ ...shell, lastVisitedAt });
+        });
+      const working = activeCount > 0 || isWorking(coordinator);
+      result.set(captain.id, {
+        unread,
+        concurrentWork: !!attention && activeCount > 0,
+        indicator: attention || (working ? "working" : null),
+        status: attention ? "attention" : working ? "working" : "idle",
+        running: Math.max(activeCount, coordinator?.runningSubagentCount ?? 0),
+        updatedAt:
+          coordinator?.latestUserMessageAt || coordinator?.latestRun
+            ? resolveThreadActivityTimestamp(coordinator)
+            : null,
+      });
+    }
+    return result;
+  }, [crews, visits]);
+
+  async function open(captain: CaptainProfile) {
+    if (opening) return;
+    setOpening(captain.id);
+    try {
+      await openCaptain(captain);
+    } catch (cause) {
+      toastManager.add({
+        type: "error",
+        title: "Could not open " + captain.name,
+        description: cause instanceof Error ? cause.message : "Check the machine connection.",
+      });
+    } finally {
+      setOpening(null);
+    }
+  }
+
+  return (
+    <section data-captains="" aria-label="Captains" className="t3-captains-section min-w-0">
+      {unbound.length > 0 && <RecoverBindings captains={unbound} byId={index.byId} />}
+      <div className="thread-tools flex items-center justify-between">
+        <h2 className="px-2 text-[0.9375rem] font-[590] tracking-[-0.015em] text-sidebar-foreground">
+          Captains
+        </h2>
+        <div>
+          <button
+            type="button"
+            aria-label="New Captain"
+            title={"New Captain (" + shortcut + ")"}
+            aria-keyshortcuts="Meta+Shift+K Control+Shift+K"
+            className="grid place-items-center rounded-lg hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+            onClick={openCreateCaptainDialog}
+          >
+            <WorkspaceGlyph mark="add" />
+          </button>
+        </div>
+      </div>
+      <div
+        className="t3-captains-sidebar min-h-[34px] max-h-[38dvh] overflow-y-auto overscroll-contain"
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+          const rows = Array.from(event.currentTarget.querySelectorAll("[data-sidebar-row]"));
+          const current = rows.findIndex((row) => row.contains(event.target as Node));
+          if (current < 0) return;
+          event.preventDefault();
+          event.stopPropagation();
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          rows[(current + step + rows.length) % rows.length]?.querySelector("button")?.focus();
+        }}
+      >
+        {hydrated && !captains.length && (
+          <button
+            type="button"
+            onClick={openCreateCaptainDialog}
+            className="flex h-[34px] w-full items-center justify-between gap-2 rounded-lg px-2 text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+          >
+            New Captain
+            <span className="text-xs">{shortcut}</span>
+          </button>
+        )}
+        {captains.map((captain) => {
+          const active =
+            (!!currentThread &&
+              currentThread === captain.coordinatorThreadId &&
+              (route?.kind === "draft" ||
+                !captain.environmentId ||
+                route?.threadRef.environmentId === captain.environmentId)) ||
+            (!!currentDraft && currentDraft === captain.draftId);
+          const { status, running, indicator, unread, concurrentWork, updatedAt } = statuses.get(
+            captain.id,
+          )!;
+          const edit = () => openEditCaptainDialog(captain.id);
+          return (
+            <div
+              key={captain.id}
+              data-sidebar-row={"captain-" + captain.id}
+              aria-current={active ? "page" : undefined}
+              className={cn(
+                "group/captain relative flex h-[34px] items-center rounded-lg",
+                active
+                  ? "bg-sidebar-row-active"
+                  : "hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover",
+              )}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                edit();
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => void open(captain)}
+                aria-busy={opening === captain.id}
+                aria-current={active ? "page" : undefined}
+                className="flex size-full min-w-0 items-center gap-2.5 rounded-lg ps-2 pe-2 text-start text-sm outline-offset-[-2px]"
+              >
+                <CompanionAvatar
+                  face={captain.face}
+                  appearance={captain.appearance}
+                  size={20}
+                  status={status}
+                />
+                <span className="truncate" dir="auto" title={captain.name}>
+                  {captain.name}
+                </span>
+                {indicator || unread ? (
+                  <span className="t3-captains-activity ms-auto shrink-0">
+                    {concurrentWork && <CaptainIndicator status="working" />}
+                    {indicator ? (
+                      <CaptainIndicator
+                        status={indicator}
+                        label={
+                          indicator === "working" && running ? running + " running" : undefined
+                        }
+                      />
+                    ) : (
+                      <CaptainIndicator status="ready" label="Unread completion" />
+                    )}
+                  </span>
+                ) : (
+                  <span
+                    aria-hidden="true"
+                    className="ms-auto min-w-6 shrink-0 text-end text-xs tabular-nums text-sidebar-muted-foreground group-focus-within/captain:opacity-0 group-hover/captain:opacity-0 pointer-coarse:opacity-0"
+                  >
+                    {updatedAt && <RelativeTimeLabel timestamp={updatedAt} />}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                aria-label={"Edit " + captain.name}
+                title="Edit Captain"
+                onClick={edit}
+                className="t3-captains-edit absolute end-1 grid size-7 place-items-center rounded-md"
+              >
+                <WorkspaceGlyph mark="more" />
+              </button>
+            </div>
+          );
+        })}
+      </div>
+      <CaptainStudioDialog />
+    </section>
+  );
+}
