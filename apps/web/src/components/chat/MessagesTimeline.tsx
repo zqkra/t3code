@@ -171,6 +171,7 @@ import {
 } from "./TimelineAssistantRows";
 import { V2EventTimelineRow } from "./TimelineV2EventRow";
 // captains:hook:timeline-filter-import
+import { captainStatusLabel } from "../../captains/captainStatusLabel";
 import { isHiddenCaptainUserMessage } from "../../captains/CaptainQueuedMessages";
 import {
   isSilentCaptainReply,
@@ -855,20 +856,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const hiddenAssistantMessageIds = new Set<string>();
     type Status = Extract<MessagesTimelineRow, { kind: "working" }>;
     let status: Status | undefined;
-    let runningShell = false;
     for (const row of rawRows) {
       switch (row.kind) {
         case "work-live":
-          if (status && row.active) {
-            const { itemType, toolLifecycleStatus } = row.entry;
-            if (
-              itemType === "command_execution" &&
-              (!toolLifecycleStatus || toolLifecycleStatus === "inProgress")
-            ) {
-              runningShell = true;
-            }
-          }
-          break;
         case "thinking":
         case "work-toggle":
         case "turn-fold":
@@ -918,7 +908,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
         case "working": {
           const { agents: _agents, ...plain } = row;
           status = plain;
-          runningShell = false;
           break;
         }
         case "work": {
@@ -951,13 +940,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
       }
     }
     if (status) {
-      visible.push({
-        ...status,
-        ...(runningShell ? { waitingLabel: gt`Running command` } : {}),
-      });
+      const { waitingLabel } = captainStatusLabel(rawRows, m);
+      visible.push({ ...status, waitingLabel });
     }
     return visible;
-  }, [captainChat, rawRows, pendingApprovalRequestIds, gt]);
+  }, [captainChat, rawRows, pendingApprovalRequestIds, m]);
   // Keep the native row in the measured footer after the last queued bubble.
   const tail = captainQueueInFooter ? transcriptRows.at(-1) : null;
   const queuedStatus = tail?.kind === "working" ? tail : null;

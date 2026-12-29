@@ -10,6 +10,7 @@ import {
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
 // captains:hook:composer-send-import
 import {
+  captainSupportsNonDestructiveSteering,
   formatCaptainStatusSnapshot,
   parseCaptainStatusQuery,
   shouldSkipSteerForCaptain,
@@ -207,13 +208,6 @@ function readEnvironmentPresentation(environmentId: EnvironmentId) {
   return appAtomRegistry.get(environmentPresentations.presentationsAtom).get(environmentId);
 }
 
-const CAPTAIN_ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
-  "preparing",
-  "starting",
-  "running",
-  "waiting",
-]);
-
 function readThreadProjection(
   environmentId: EnvironmentId,
   threadId: ThreadId,
@@ -223,41 +217,6 @@ function readThreadProjection(
       environmentThreadDetails.quietThreadAtom(scopeThreadRef(environmentId, threadId)),
     )?.projection ?? null
   );
-}
-
-function activeRunSupportsNonDestructiveSteering(
-  projection: Pick<
-    ThreadStructure,
-    "thread" | "runs" | "providerThreads" | "providerSessions"
-  > | null,
-): boolean {
-  if (projection === null) return false;
-  const activeRun = projection.runs.findLast((run) =>
-    CAPTAIN_ACTIVE_RUN_STATUSES.has(run.status),
-  );
-  if (activeRun === undefined) return false;
-  const providerThreadId =
-    activeRun.providerThreadId ?? projection.thread.activeProviderThreadId ?? null;
-  const activeProviderThread =
-    providerThreadId === null
-      ? null
-      : (projection.providerThreads.find((thread) => thread.id === providerThreadId) ?? null);
-  const attachedProviderThread =
-    activeProviderThread ??
-    projection.providerThreads.find(
-      (thread) =>
-        thread.appThreadId === projection.thread.id && thread.providerSessionId !== null,
-    ) ??
-    null;
-  const sessionId = attachedProviderThread?.providerSessionId ?? null;
-  const providerSession =
-    sessionId !== null
-      ? (projection.providerSessions.find((session) => session.id === sessionId) ?? null)
-      : (projection.providerSessions.findLast(
-          (session) => session.status !== "stopped" && session.status !== "error",
-        ) ?? null);
-  const turns = providerSession?.capabilities.turns;
-  return turns?.supportsActiveSteering === true && turns.activeSteeringInterruptsTools !== true;
 }
 
 function liveAttachmentCapabilities(
@@ -1230,13 +1189,11 @@ export function useComposerSend(input: ComposerSendInput) {
     const captainCanSteer =
       Boolean(activeCaptain) &&
       (phase === "running" || phase === "connecting") &&
-      activeRunSupportsNonDestructiveSteering(captainProjection);
+      captainSupportsNonDestructiveSteering(captainProjection);
     const effectiveDispatchMode =
-      activeCaptain &&
-      shouldSkipSteerForCaptain(activeCaptain) &&
+      shouldSkipSteerForCaptain(activeCaptain, captainCanSteer) &&
       (phase === "running" || phase === "connecting") &&
-      (dispatchMode === "auto" || dispatchMode === "steer") &&
-      !captainCanSteer
+      (dispatchMode === "auto" || dispatchMode === "steer")
         ? "queue"
         : dispatchMode;
     const plainProjectBaseBranch = readWorktreeBaseBranch(activeProject);

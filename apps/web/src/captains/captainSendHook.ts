@@ -250,14 +250,83 @@ export function prepareCaptainOutboundPrompt(
   return `${charter}\n\nUser request:\n${userText}`;
 }
 
+const CAPTAIN_ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set([
+  "preparing",
+  "starting",
+  "running",
+  "waiting",
+]);
+
+export interface CaptainSteeringProjection {
+  readonly thread: {
+    readonly id: string;
+    readonly activeProviderThreadId?: string | null | undefined;
+  };
+  readonly runs: ReadonlyArray<{
+    readonly status: string;
+    readonly providerThreadId?: string | null | undefined;
+  }>;
+  readonly providerThreads: ReadonlyArray<{
+    readonly id: string;
+    readonly appThreadId?: string | null | undefined;
+    readonly providerSessionId?: string | null | undefined;
+  }>;
+  readonly providerSessions: ReadonlyArray<{
+    readonly id: string;
+    readonly status: string;
+    readonly capabilities: {
+      readonly turns: {
+        readonly supportsActiveSteering?: boolean | undefined;
+        readonly activeSteeringInterruptsTools?: boolean | undefined;
+      };
+    };
+  }>;
+}
+
+export function captainSupportsNonDestructiveSteering(
+  projection: CaptainSteeringProjection | null | undefined,
+): boolean {
+  if (!projection) return false;
+  const activeRun = projection.runs.findLast((run) =>
+    CAPTAIN_ACTIVE_RUN_STATUSES.has(run.status),
+  );
+  if (activeRun === undefined) return false;
+  const providerThreadId =
+    activeRun.providerThreadId ?? projection.thread.activeProviderThreadId ?? null;
+  const activeProviderThread =
+    providerThreadId === null
+      ? null
+      : (projection.providerThreads.find((thread) => thread.id === providerThreadId) ?? null);
+  const attachedProviderThread =
+    activeProviderThread ??
+    projection.providerThreads.find(
+      (thread) =>
+        thread.appThreadId === projection.thread.id && thread.providerSessionId !== null,
+    ) ??
+    null;
+  const sessionId = attachedProviderThread?.providerSessionId ?? null;
+  const providerSession =
+    sessionId !== null
+      ? (projection.providerSessions.find((session) => session.id === sessionId) ?? null)
+      : (projection.providerSessions.findLast(
+          (session) => session.status !== "stopped" && session.status !== "error",
+        ) ?? null);
+  const turns = providerSession?.capabilities.turns;
+  return turns?.supportsActiveSteering === true && turns.activeSteeringInterruptsTools !== true;
+}
+
 /**
- * Captains always queue silently instead of steering a running turn and showing
- * a mid-turn interruption banner.
+ * Captains steer live turns on providers with non-destructive active steering
+ * so human follow-ups reach the Captain immediately instead of sitting behind
+ * a long turn. Providers whose steering interrupts tools or lacks live steering
+ * continue to queue silently.
  */
 export function shouldSkipSteerForCaptain(
   captain: Pick<CaptainProfile, "id"> | null | undefined,
+  supportsNonDestructiveSteering = false,
 ): boolean {
-  return captain !== null && captain !== undefined;
+  if (captain === null || captain === undefined) return false;
+  return !supportsNonDestructiveSteering;
 }
 
 export function isHiddenCaptainInternalMessage(text: string | null | undefined): boolean {

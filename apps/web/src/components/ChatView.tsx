@@ -403,7 +403,10 @@ import { ChatHeader } from "./chat/ChatHeader";
 import { CaptainQueuedMessages } from "../captains/CaptainQueuedMessages";
 import { CaptainEmptyHero } from "../captains/CaptainEmptyHero";
 import { CaptainRunningDock } from "../captains/CaptainRunningDock";
-import { shouldSkipSteerForCaptain } from "../captains/captainSendHook";
+import {
+  captainSupportsNonDestructiveSteering,
+  shouldSkipSteerForCaptain,
+} from "../captains/captainSendHook";
 import { findCaptainByDraft, useCaptainStore } from "../captains/captainStore";
 import { useSideChat } from "./chat/useSideChat";
 import { sideThreadComposer, sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
@@ -1851,7 +1854,10 @@ export default function ChatView(props: ChatViewProps) {
     return draftId ? (findCaptainByDraft(state.profiles, draftId) ?? null) : null;
   });
   const canSteer =
-    !shouldSkipSteerForCaptain(activeCaptain) &&
+    !shouldSkipSteerForCaptain(
+      activeCaptain,
+      captainSupportsNonDestructiveSteering(serverProjection),
+    ) &&
     threadCanSteer(serverProjection, {
       ...steerInput,
       stopRequested:

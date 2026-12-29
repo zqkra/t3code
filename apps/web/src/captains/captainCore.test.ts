@@ -42,6 +42,7 @@ import {
   isHiddenCaptainInternalMessage,
   isSilentCaptainReply,
   prepareCaptainOutboundPrompt,
+  captainSupportsNonDestructiveSteering,
   shouldSkipSteerForCaptain,
   stripCaptainCharterPrefix,
   extractMentionedInternalThreadIds,
@@ -1663,7 +1664,39 @@ describe("captainSendHook prompt preparation", () => {
     });
     expect(followUp).toBe("  raw   follow up  ");
     expect(shouldSkipSteerForCaptain(captain)).toBe(true);
+    expect(shouldSkipSteerForCaptain(captain, false)).toBe(true);
+    expect(shouldSkipSteerForCaptain(captain, true)).toBe(false);
     expect(shouldSkipSteerForCaptain(null)).toBe(false);
+    expect(
+      captainSupportsNonDestructiveSteering({
+        thread: { id: "coord-1", activeProviderThreadId: "pt-1" },
+        runs: [{ status: "running", providerThreadId: "pt-1" }],
+        providerThreads: [{ id: "pt-1", appThreadId: "coord-1", providerSessionId: "ps-1" }],
+        providerSessions: [
+          {
+            id: "ps-1",
+            status: "ready",
+            capabilities: { turns: { supportsActiveSteering: true } },
+          },
+        ],
+      }),
+    ).toBe(true);
+    expect(
+      captainSupportsNonDestructiveSteering({
+        thread: { id: "coord-1", activeProviderThreadId: "pt-1" },
+        runs: [{ status: "running", providerThreadId: "pt-1" }],
+        providerThreads: [{ id: "pt-1", appThreadId: "coord-1", providerSessionId: "ps-1" }],
+        providerSessions: [
+          {
+            id: "ps-1",
+            status: "ready",
+            capabilities: {
+              turns: { supportsActiveSteering: true, activeSteeringInterruptsTools: true },
+            },
+          },
+        ],
+      }),
+    ).toBe(false);
   });
 
   it("answers /status and /estado locally and writes local notes", () => {
