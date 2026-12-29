@@ -24,8 +24,10 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { getCaptainRegistry } from "../captains/captainService.ts";
 import type { OrchestratorV2Error } from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { forkInheritedRunOrdinals, ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
@@ -79,6 +81,7 @@ function failureMessage(cause: Cause.Cause<unknown>): string {
 }
 
 const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
   const threads = yield* ThreadManagementService.ThreadManagementService;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -156,6 +159,16 @@ const make = Effect.gen(function* () {
   const execute: ThreadTitleRegenerationService["Service"]["execute"] = Effect.fn(
     "ThreadTitleRegenerationService.execute",
   )(function* (input) {
+    // captains:hook:skip-auto-title
+    const captain = getCaptainRegistry(config.stateDir).findByCoordinatorThreadId(input.threadId);
+    if (captain !== null) {
+      return yield* complete({
+        threadId: input.threadId,
+        requestId: input.requestId,
+        kind: input.kind,
+        outcome: { status: "unchanged" },
+      });
+    }
     const outcome: Outcome | { readonly status: "stale" } = yield* Effect.gen(function* () {
       const projection = yield* threads.getThreadRecords(
         input.threadId,

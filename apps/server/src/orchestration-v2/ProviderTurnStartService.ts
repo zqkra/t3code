@@ -51,6 +51,8 @@ import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 
 import * as ServerConfig from "../config.ts";
+import { buildWorkerTurn1Context } from "../captains/botPrompts.ts";
+import { getCaptainRegistry } from "../captains/captainService.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -307,6 +309,27 @@ function unsettledStoppedProviderTurn(
 }
 
 export const isProviderTurnStartError = Schema.is(ProviderTurnStartError);
+
+interface CaptainTurnContextSession {
+  readonly providerThreadId: string;
+  readonly nativeId: string | null;
+  readonly boundaryOrdinal: number;
+  readonly injectedAtMs: number;
+}
+
+const captainTurnContextSessions = new Map<string, CaptainTurnContextSession>();
+const MAX_CAPTAIN_TURN_CONTEXT_SESSIONS = 2048;
+
+const rememberCaptainTurnContextSession = (
+  threadId: string,
+  session: CaptainTurnContextSession,
+): void => {
+  captainTurnContextSessions.delete(threadId);
+  captainTurnContextSessions.set(threadId, session);
+  if (captainTurnContextSessions.size <= MAX_CAPTAIN_TURN_CONTEXT_SESSIONS) return;
+  const oldest = captainTurnContextSessions.keys().next().value;
+  if (oldest !== undefined) captainTurnContextSessions.delete(oldest);
+};
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const isProviderAdapterOpenSessionError = Schema.is(
@@ -518,6 +541,7 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    const config = yield* ServerConfig.ServerConfig;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1671,7 +1695,64 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      let resolvedRuntimePolicy = resolvedPolicy.success;
+      // captains:hook:bot-folder-extra-root
+      const botFolderRegistry = getCaptainRegistry(config.stateDir);
+      const botFolderThreadId = projection.thread.id;
+      let botFolderCaptain = botFolderRegistry.findByCoordinatorThreadId(botFolderThreadId);
+      if (botFolderCaptain === null) {
+        const lineage = projection.thread.lineage;
+        const ancestorIds = new Set<string>();
+        const addAncestor = (value: string | null | undefined) => {
+          const trimmed = value?.trim();
+          if (trimmed !== undefined && trimmed.length > 0 && trimmed !== botFolderThreadId) {
+            ancestorIds.add(trimmed);
+          }
+        };
+        addAncestor(lineage.parentThreadId);
+        addAncestor(lineage.rootThreadId);
+        botFolderCaptain = botFolderRegistry.findOwnerOfWorkerThread(
+          botFolderThreadId,
+          [...ancestorIds],
+        );
+        if (botFolderCaptain === null) {
+          for (const start of [lineage.parentThreadId, lineage.rootThreadId]) {
+            let current: string | null = start;
+            const seen = new Set<string>();
+            for (let depth = 0; current !== null && depth < 8; depth += 1) {
+              const trimmed = current.trim();
+              if (trimmed.length === 0 || seen.has(trimmed)) break;
+              seen.add(trimmed);
+              const ancestor = yield* projectionStore
+                .findThread(ThreadId.make(trimmed))
+                .pipe(Effect.catchCause(() => Effect.succeed(null)));
+              if (ancestor === null) break;
+              addAncestor(ancestor.lineage.parentThreadId);
+              addAncestor(ancestor.lineage.rootThreadId);
+              botFolderCaptain = botFolderRegistry.findOwnerOfWorkerThread(botFolderThreadId, [
+                ...ancestorIds,
+              ]);
+              if (botFolderCaptain !== null) break;
+              current = ancestor.lineage.parentThreadId;
+            }
+            if (botFolderCaptain !== null) break;
+          }
+        }
+      }
+      const botFolderPath = botFolderCaptain?.folderPath.trim();
+      if (botFolderPath !== undefined && botFolderPath.length > 0) {
+        const existingWorkspace = resolvedRuntimePolicy.workspace;
+        const existingExtraRoots = existingWorkspace?.extraRoots ?? [];
+        if (!existingExtraRoots.includes(botFolderPath)) {
+          resolvedRuntimePolicy = {
+            ...resolvedRuntimePolicy,
+            workspace: {
+              folders: existingWorkspace?.folders ?? [],
+              extraRoots: [...existingExtraRoots, botFolderPath],
+            },
+          };
+        }
+      }
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -1686,7 +1767,7 @@ export const layer: Layer.Layer<
       if (abandonedTurn !== undefined) {
         const liveSession = yield* providerSessions.get(providerSessionId);
         if (Option.isSome(liveSession)) {
-          // The run already ended without stopping its provider — a failed start, an
+          // The run already ended without stopping its provider - a failed start, an
           // ignored Stop, or an interrupt that never confirmed. Recover that exact
           // turn before reusing its native conversation.
           const recovered = yield* Effect.result(
@@ -3287,7 +3368,51 @@ export const layer: Layer.Layer<
             (hasFullSummary || isForkHistoryOfRewoundRun(handoff)) && !deliveredToTarget(handoff),
         );
       };
+      const captainRegistry = getCaptainRegistry(config.stateDir);
+      const captainThreadId = projection.thread.id;
+      let hasCaptainContextCandidate =
+        captainRegistry.findByCoordinatorThreadId(captainThreadId) !== null;
+      if (!hasCaptainContextCandidate) {
+        const lineage = projection.thread.lineage;
+        const ancestorIds = new Set<string>();
+        const addAncestor = (value: string | null | undefined) => {
+          const trimmed = value?.trim();
+          if (trimmed !== undefined && trimmed.length > 0 && trimmed !== captainThreadId) {
+            ancestorIds.add(trimmed);
+          }
+        };
+        addAncestor(lineage.parentThreadId);
+        addAncestor(lineage.rootThreadId);
+        hasCaptainContextCandidate =
+          captainRegistry.findOwnerOfWorkerThread(captainThreadId, [...ancestorIds]) !== null;
+        if (!hasCaptainContextCandidate) {
+          for (const start of [lineage.parentThreadId, lineage.rootThreadId]) {
+            let current: string | null = start;
+            const seen = new Set<string>();
+            for (let depth = 0; current !== null && depth < 8; depth += 1) {
+              const trimmed = current.trim();
+              if (trimmed.length === 0 || seen.has(trimmed)) break;
+              seen.add(trimmed);
+              const ancestor = yield* projectionStore
+                .findThread(ThreadId.make(trimmed))
+                .pipe(Effect.catchCause(() => Effect.succeed(null)));
+              if (ancestor === null) break;
+              addAncestor(ancestor.lineage.parentThreadId);
+              addAncestor(ancestor.lineage.rootThreadId);
+              if (
+                captainRegistry.findOwnerOfWorkerThread(captainThreadId, [...ancestorIds]) !== null
+              ) {
+                hasCaptainContextCandidate = true;
+                break;
+              }
+              current = ancestor.lineage.parentThreadId;
+            }
+            if (hasCaptainContextCandidate) break;
+          }
+        }
+      }
       const carriesPendingContext =
+        hasCaptainContextCandidate ||
         effectiveHandoffs.length > 0 ||
         retryHandoff.handoffs.length > 0 ||
         pendingAttachments(retryHandoff).length > 0 ||
@@ -3617,7 +3742,176 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          // captains:hook:turn-context
+          let pendingCaptainInjection: (() => void) | undefined;
+          let pendingCaptainPiggybackCommit: (() => void) | undefined;
+          const captainTurnContext = yield* Effect.gen(function* () {
+            if (slashCommand) return "";
+            const registry = getCaptainRegistry(config.stateDir);
+            const threadId = projection.thread.id;
+            const runsById = new Map(projection.runs.map((run) => [run.id, run]));
+            const attemptsById = new Map(
+              projection.attempts.map((attempt) => [attempt.id, attempt]),
+            );
+            const messagesById = new Map(
+              projection.messages.map((message) => [message.id, message]),
+            );
+            const boundaryOrdinal = contextBoundaryOrdinal(projection);
+            const targetNativeId = targetThread.nativeThreadRef?.nativeId ?? null;
+            let lastDeliveredTurn: (typeof projection.providerTurns)[number] | undefined;
+            for (const turn of projection.providerTurns) {
+              if (turn.providerThreadId !== targetThread.id) continue;
+              if (!isDeliveredProviderTurn(turn)) continue;
+              const deliveredAttempt =
+                turn.runAttemptId === null ? undefined : attemptsById.get(turn.runAttemptId);
+              const deliveredRun =
+                deliveredAttempt === undefined ? undefined : runsById.get(deliveredAttempt.runId);
+              const deliveredMessage =
+                deliveredRun === undefined
+                  ? undefined
+                  : messagesById.get(deliveredRun.userMessageId);
+              // Slash commands send no inline context, so their turn never delivered the charter.
+              if (
+                deliveredMessage !== undefined &&
+                isSlashCommandMessage(deliveredMessage)
+              ) {
+                continue;
+              }
+              if (lastDeliveredTurn === undefined || turn.ordinal > lastDeliveredTurn.ordinal) {
+                lastDeliveredTurn = turn;
+              }
+            }
+            const lastDeliveredAttempt =
+              lastDeliveredTurn === undefined || lastDeliveredTurn.runAttemptId === null
+                ? undefined
+                : attemptsById.get(lastDeliveredTurn.runAttemptId);
+            const lastDeliveredRun =
+              lastDeliveredAttempt === undefined
+                ? undefined
+                : runsById.get(lastDeliveredAttempt.runId);
+            const lastDeliveredRunOrdinal = lastDeliveredRun?.ordinal ?? 0;
+            const lastDeliveredNativeId =
+              lastDeliveredTurn?.nativeThreadRef?.nativeId ??
+              lastDeliveredAttempt?.nativeThreadId;
+            const lastDeliveredAt = lastDeliveredTurn?.completedAt ?? lastDeliveredTurn?.startedAt ?? null;
+            const lastDeliveredAtMs =
+              lastDeliveredAt === null ? Number.NaN : DateTime.toEpochMillis(lastDeliveredAt);
+            const lastInjected = captainTurnContextSessions.get(threadId);
+            const deliveredNativeChanged =
+              lastDeliveredNativeId !== undefined &&
+              lastDeliveredNativeId !== targetNativeId;
+            const injectedSessionChanged =
+              lastInjected !== undefined &&
+              (lastInjected.providerThreadId !== targetThread.id ||
+                lastInjected.nativeId !== targetNativeId ||
+                lastInjected.boundaryOrdinal !== boundaryOrdinal);
+            const boundaryAdvancedSinceDelivered =
+              lastDeliveredTurn !== undefined &&
+              boundaryOrdinal > 0 &&
+              boundaryOrdinal > lastDeliveredRunOrdinal;
+            const contextDeferredOnLastTurn = lastDeliveredTurn?.contextDeferred === true;
+            const lastDeliveredMessage =
+              lastDeliveredRun === undefined
+                ? undefined
+                : messagesById.get(lastDeliveredRun.userMessageId);
+            const lastTurnWasCompaction =
+              lastDeliveredMessage !== undefined &&
+              isCompactionCommandMessage(lastDeliveredMessage);
+            const isFirstProviderTurnForSession =
+              lastDeliveredTurn === undefined ||
+              deliveredNativeChanged ||
+              injectedSessionChanged ||
+              boundaryAdvancedSinceDelivered ||
+              contextDeferredOnLastTurn ||
+              lastTurnWasCompaction;
+            const recordInjection = () => {
+              rememberCaptainTurnContextSession(threadId, {
+                providerThreadId: targetThread.id,
+                nativeId: targetNativeId,
+                boundaryOrdinal,
+                injectedAtMs: Date.now(),
+              });
+            };
+            const coordinator = registry.findByCoordinatorThreadId(threadId);
+            if (coordinator !== null) {
+              const promotedAtMs = Date.parse(
+                coordinator.coordinatorBoundAt ?? coordinator.createdAt,
+              );
+              const promotedSinceLastDelivered =
+                lastDeliveredTurn !== undefined &&
+                Number.isFinite(promotedAtMs) &&
+                Number.isFinite(lastDeliveredAtMs) &&
+                lastDeliveredAtMs < promotedAtMs &&
+                (lastInjected === undefined || lastInjected.injectedAtMs < promotedAtMs);
+              const isFirstTurnForCoordinator =
+                isFirstProviderTurnForSession || promotedSinceLastDelivered;
+              const parts: Array<string> = [];
+              const isInternalReport = providerMessage.text
+                .trimStart()
+                .startsWith("[Captain internal report]");
+              const isHumanTurn =
+                providerMessage.createdBy === "user" &&
+                providerMessage.creationSource !== "server" &&
+                !isInternalReport;
+              const piggyback = registry.peekUserTurnPiggyback(coordinator.id);
+              if (isFirstTurnForCoordinator) {
+                parts.push(registry.getContext(coordinator.id).charter);
+                pendingCaptainInjection = recordInjection;
+              }
+              if (piggyback !== null && piggyback.payload.trim().length > 0) {
+                parts.push(
+                  `[Captain pending updates]\n${piggyback.payload.trim()}\n[/Captain pending updates]`,
+                );
+              }
+              const deliveredKeys = piggyback?.keys ?? [];
+              pendingCaptainPiggybackCommit = () =>
+                registry.commitUserTurnPiggyback(coordinator.id, deliveredKeys, {
+                  resetHops: isHumanTurn,
+                });
+              return parts.filter((part) => part.trim().length > 0).join("\n\n");
+            }
+            if (!isFirstProviderTurnForSession) return "";
+            const lineage = projection.thread.lineage;
+            const ancestorIds = new Set<string>();
+            const addAncestor = (value: string | null | undefined) => {
+              const trimmed = value?.trim();
+              if (trimmed !== undefined && trimmed.length > 0 && trimmed !== threadId) {
+                ancestorIds.add(trimmed);
+              }
+            };
+            addAncestor(lineage.parentThreadId);
+            addAncestor(lineage.rootThreadId);
+            for (const start of [lineage.parentThreadId, lineage.rootThreadId]) {
+              let current: string | null = start;
+              const seen = new Set<string>();
+              for (let depth = 0; current !== null && depth < 8; depth += 1) {
+                const trimmed = current.trim();
+                if (trimmed.length === 0 || seen.has(trimmed)) break;
+                seen.add(trimmed);
+                const ancestor = yield* projectionStore
+                  .findThread(ThreadId.make(trimmed))
+                  .pipe(Effect.catchCause(() => Effect.succeed(null)));
+                if (ancestor === null) break;
+                addAncestor(ancestor.lineage.parentThreadId);
+                addAncestor(ancestor.lineage.rootThreadId);
+                current = ancestor.lineage.parentThreadId;
+              }
+            }
+            const owner = registry.findOwnerOfWorkerThread(threadId, [...ancestorIds]);
+            if (owner === null) return "";
+            const snapshot = registry.getContext(owner.id);
+            const workerContext = buildWorkerTurn1Context({ name: owner.name }, snapshot.crewMd);
+            pendingCaptainInjection = recordInjection;
+            return workerContext;
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Captain turn context injection failed", {
+                threadId: projection.thread.id,
+                cause,
+              }).pipe(Effect.as("")),
+            ),
+          );
+          const context = [delivery.context, sideChatContext, turnContext, captainTurnContext]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -3734,6 +4028,10 @@ export const layer: Layer.Layer<
                 : Effect.void,
             ),
           );
+          if (!promptDroppedOnTerminal && !ranBareCommand) {
+            pendingCaptainInjection?.();
+            pendingCaptainPiggybackCommit?.();
+          }
           // Serialize acceptance writes against dropped-terminal restoration so neither overwrites the other.
           yield* inlineDeliveryLock.withPermits(1)(
             Effect.gen(function* () {
@@ -3981,6 +4279,7 @@ export const layer: Layer.Layer<
           inlineDeliveryLock.withPermits(1)(
             Effect.sync(() => {
               promptDroppedOnTerminal = true;
+              captainTurnContextSessions.delete(threadId);
               return inlineDeliveredHandoffs;
             }),
           ),

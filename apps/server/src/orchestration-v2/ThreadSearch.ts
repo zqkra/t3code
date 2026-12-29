@@ -52,6 +52,8 @@ import {
 } from "./messageSearchIndex.ts";
 import { loadOlderSettledThreadsPage } from "./ShellStream.ts";
 import { withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
+import * as ServerConfig from "../config.ts";
+import { getCaptainRegistry } from "../captains/captainService.ts";
 
 // When the user last wrote in the thread aliased `threads`, as the clients
 // rank recency; agent notices and scheduled task prompts in the user role do not count.
@@ -147,6 +149,7 @@ const HIT_THREAD_PROBE_LIMIT = 200;
 // Without the index, how many of the newest messages a search scans.
 const MESSAGE_SCAN_LIMIT = 20_000;
 const NON_ASCII = /[\u0080-\uffff]/;
+const EMPTY_HIDDEN_THREAD_IDS: ReadonlySet<string> = new Set();
 
 /** SQLite's lower() folds ASCII only, so a short word is checked as each spelling it can match. */
 function shortTokenSpellings(token: string): ReadonlyArray<string> {
@@ -871,6 +874,13 @@ const isUntouchedAutomated = (
 /** @public */
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const config = Option.getOrNull(yield* Effect.serviceOption(ServerConfig.ServerConfig));
+  // captains:hook:search-filter
+  const hiddenCaptainThreadIds = (): ReadonlySet<string> => {
+    if (config === null) return EMPTY_HIDDEN_THREAD_IDS;
+    const hidden = getCaptainRegistry(config.stateDir).hiddenThreadIds();
+    return hidden.size === 0 ? EMPTY_HIDDEN_THREAD_IDS : hidden;
+  };
 
   const searchRows = SqlSchema.findAll({
     Request: SearchRequest,
@@ -995,6 +1005,11 @@ export const make = Effect.gen(function* () {
       readonly offset: number;
     };
     const limit = input.limit ?? 50;
+    const hiddenCaptainIds = hiddenCaptainThreadIds();
+    const excludedThreadIds =
+      hiddenCaptainIds.size === 0
+        ? input.excludedThreadIds
+        : new Set<string>([...(input.excludedThreadIds ?? []), ...hiddenCaptainIds]);
     const rows = yield* read(
       Effect.gen(function* () {
         const indexes = yield* sql<{ readonly name: string }>`
@@ -1011,7 +1026,7 @@ export const make = Effect.gen(function* () {
         return yield* searchRows({
           ...messageSearch,
           projectIds: input.projectIds,
-          excludedThreadIds: [...(input.excludedThreadIds ?? [])],
+          excludedThreadIds: [...(excludedThreadIds ?? [])],
         });
       }),
     );
@@ -1212,11 +1227,16 @@ export const make = Effect.gen(function* () {
       titleCandidateSubject,
     );
     titleCandidateSubjects = kept;
+    const hiddenCaptainIds = hiddenCaptainThreadIds();
+    const visibleCandidates =
+      hiddenCaptainIds.size === 0
+        ? candidates
+        : candidates.filter((subject) => !hiddenCaptainIds.has(subject.base.id));
     const titleById = new Map(
-      candidates.map((subject) => [subject.base.id, subject.title] as const),
+      visibleCandidates.map((subject) => [subject.base.id, subject.title] as const),
     );
     const titleRanked = yield* rankTitles({
-      candidates,
+      candidates: visibleCandidates,
       normalizedQuery,
       now,
       // An agent's search has no use for the user's palette picks.
@@ -1372,15 +1392,22 @@ export const make = Effect.gen(function* () {
             : null;
       }
     }
+    const hiddenCaptainIds = hiddenCaptainThreadIds();
+    const visibleCandidates =
+      hiddenCaptainIds.size === 0
+        ? candidates
+        : candidates.filter((subject) => !hiddenCaptainIds.has(subject.base.id));
     const ranked = yield* rankTitles({
-      candidates,
+      candidates: visibleCandidates,
       normalizedQuery,
       now,
       picks: true,
     });
     const titleIds = ranked.slice(0, OLDER_SETTLED_TITLE_ROWS).map(({ item }) => item.base.id);
     const shown = new Set(titleIds);
-    const messageCandidates = [...new Set(messageThreadIds)].filter((id) => !shown.has(id));
+    const messageCandidates = [...new Set(messageThreadIds)].filter(
+      (id) => !shown.has(id) && !hiddenCaptainIds.has(id),
+    );
     const older =
       messageCandidates.length === 0
         ? new Set<ThreadId>()
