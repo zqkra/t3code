@@ -852,6 +852,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const transcriptRows = useMemo(() => {
     if (!captainChat) return rawRows;
     const visible: MessagesTimelineRow[] = [];
+    const hiddenAssistantMessageIds = new Set<string>();
     type Status = Extract<MessagesTimelineRow, { kind: "working" }>;
     let status: Status | undefined;
     let runningShell = false;
@@ -879,6 +880,18 @@ const ConversationTimeline = memo(function ConversationTimeline({
           if (item.type !== "subagent" && !isCaptainInternalNotice(item)) visible.push(row);
           break;
         }
+        case "assistant-meta": {
+          if (
+            hiddenAssistantMessageIds.has(row.message.id) ||
+            (row.message.streaming
+              ? isStreamingSilentCaptainReply(row.message.text)
+              : isSilentCaptainReply(row.message.text))
+          ) {
+            break;
+          }
+          visible.push(row);
+          break;
+        }
         case "message": {
           const { role, createdBy, creationSource, text } = row.message;
           if (role === "user" && isHiddenCaptainUserMessage(row.message)) {
@@ -890,6 +903,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
               ? isStreamingSilentCaptainReply(text)
               : isSilentCaptainReply(text))
           ) {
+            hiddenAssistantMessageIds.add(row.message.id);
             break;
           }
           const internal =
