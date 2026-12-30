@@ -159,6 +159,6 @@ export interface CaptainReportIngestResult {
   readonly reason?: string;
 }
 
-export const MAX_AUTONOMOUS_HOPS = 4;
+export const MAX_AUTONOMOUS_HOPS = 24;
 export const COALESCE_QUIET_WINDOW_MS = 3_000;
 export const COALESCE_HARD_CAP_MS = 10_000;

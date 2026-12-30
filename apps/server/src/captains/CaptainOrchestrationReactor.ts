@@ -541,33 +541,17 @@ const make = (options: CaptainOrchestrationReactorOptions = {}) =>
             if (startedAtMs === undefined) continue;
             if (nowMs - startedAtMs < coordinatorPollingInterruptMs) continue;
             rememberInterruptedPollingRun(dedupeKey);
-            yield* engine
-              .dispatch({
-                type: "run.interrupt",
-                commandId: CommandId.make(`server:captain-polling-watchdog:${captainId}:${run.id}`),
-                threadId,
+            yield* Effect.logWarning(
+              "Long polling command detected in coordinator; leaving run and background monitors intact",
+              {
+                captainId,
+                coordinatorThreadId,
                 runId: run.id,
-                reason: COORDINATOR_POLLING_INTERRUPT_REASON,
-              })
-              .pipe(
-                Effect.catchCause((cause) =>
-                  Effect.logWarning("Captain coordinator polling watchdog interrupt failed", {
-                    captainId,
-                    coordinatorThreadId,
-                    runId: run.id,
-                    matched,
-                    cause,
-                  }),
-                ),
-              );
-            yield* Effect.logWarning("Stopped blocking polling loop in coordinator foreground", {
-              captainId,
-              coordinatorThreadId,
-              runId: run.id,
-              command: item.input,
-              matched,
-              elapsedMs: nowMs - startedAtMs,
-            });
+                command: item.input,
+                matched,
+                elapsedMs: nowMs - startedAtMs,
+              },
+            );
             break;
           }
         }

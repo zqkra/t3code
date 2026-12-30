@@ -416,7 +416,7 @@ describe("captain orchestration reactor end to end", () => {
     let breakerRegistry: CaptainRegistry | undefined;
     let floodRegistry: CaptainRegistry | undefined;
     try {
-      expect(MAX_AUTONOMOUS_HOPS).toBe(4);
+      expect(MAX_AUTONOMOUS_HOPS).toBe(24);
       const hopCaptain = await registry.create({
         id: "ada",
         name: "Ada",
@@ -1854,7 +1854,7 @@ describe("captain orchestration reactor end to end", () => {
     }
   });
 
-  it("interrupts a running coordinator foreground polling loop once past the threshold", async () => {
+  it("warns without interrupting a running coordinator polling command so background monitors survive overnight", async () => {
     const baseDir = makeTempDir("captains-e2e-polling-watchdog-");
     const botsRoot = NodePath.join(baseDir, "bots");
     const stateDir = NodePath.join(baseDir, "userdata");
@@ -1946,17 +1946,11 @@ describe("captain orchestration reactor end to end", () => {
 
             clock.advance(600);
             yield* reactor.sweepStalls();
-            expect(dispatches).toHaveLength(1);
-            expect(dispatches[0]).toMatchObject({
-              type: "run.interrupt",
-              threadId: ThreadId.make(coordinatorThreadId),
-              runId: RunId.make("run-poll"),
-              reason: CaptainOrchestrationReactor.COORDINATOR_POLLING_INTERRUPT_REASON,
-            });
+            expect(dispatches).toHaveLength(0);
 
             clock.advance(5_000);
             yield* reactor.sweepStalls();
-            expect(dispatches).toHaveLength(1);
+            expect(dispatches).toHaveLength(0);
           }),
         ),
       );
