@@ -26,8 +26,10 @@ import {
   CaptainReactor,
   MAX_SEEN_HASHES,
   MAX_SEEN_KEYS,
+  MAX_WAKE_RETRIES,
   NUDGE_RETRY_MS,
   STALL_MS,
+  WAKE_RETRY_BASE_MS,
 } from "./captainReactor.ts";
 import {
   CaptainRegistry,
@@ -45,6 +47,10 @@ function makeTempDir(prefix: string): string {
   tempDirs.push(dir);
   return dir;
 }
+
+const flushMicrotasks = async (): Promise<void> => {
+  for (let index = 0; index < 4; index += 1) await Promise.resolve();
+};
 
 function makeCaptain(folderPath: string, overrides: Partial<Captain> = {}): Captain {
   const now = new Date().toISOString();
@@ -876,6 +882,179 @@ describe("captain reactor", () => {
       reactor.dispose();
     }
   });
+
+  it("retries transient wake failures with exponential backoff up to the retry limit", async () => {
+    let nowMs = 1_000_000;
+    const timers: Array<{ readonly fn: () => void; readonly at: number; cancelled: boolean }> = [];
+    const schedule = (fn: () => void, ms: number) => {
+      const timer = { fn, at: nowMs + Math.max(0, ms), cancelled: false };
+      timers.push(timer);
+      return () => {
+        timer.cancelled = true;
+      };
+    };
+    const attempts: Array<number> = [];
+    const reactor = new CaptainReactor({
+      now: () => nowMs,
+      schedule,
+      quietWindowMs: 100,
+      hardCapMs: 100,
+      wakeRetryBaseMs: 1_000,
+      wakeRetryMaxMs: 5_000,
+      onWake: () => {
+        attempts.push(nowMs);
+        return Promise.reject(new Error("transient wake failure"));
+      },
+    });
+    try {
+      const result = reactor.ingestReport("cap-backoff", {
+        workerThreadId: "worker-backoff",
+        runId: "run-backoff",
+        kind: "failed",
+        summary: "Retry with backoff",
+      });
+      expect(result.action).toBe("wake");
+      await flushMicrotasks();
+      expect(attempts).toEqual([1_000_000]);
+      expect(reactor.pendingCount("cap-backoff")).toBe(1);
+
+      const activeTimers = () => timers.filter((timer) => !timer.cancelled);
+      for (let retry = 1; retry <= MAX_WAKE_RETRIES; retry += 1) {
+        const due = activeTimers().sort((left, right) => left.at - right.at)[0];
+        expect(due).toBeDefined();
+        if (due === undefined) return;
+        nowMs = due.at;
+        due.cancelled = true;
+        due.fn();
+        await flushMicrotasks();
+      }
+      expect(attempts).toEqual([
+        1_000_000,
+        1_001_000,
+        1_003_000,
+        1_007_000,
+        1_012_000,
+        1_017_000,
+      ]);
+      expect(reactor.pendingCount("cap-backoff")).toBe(1);
+      expect(activeTimers()).toHaveLength(0);
+      expect(reactor.sweepPendingWakes(nowMs + 1_000_000)).toBe(0);
+    } finally {
+      reactor.dispose();
+    }
+  });
+
+  it("persists nextRetryAt across reload and respects backoff until sweep", async () => {
+    const statePath = NodePath.join(makeTempDir("captains-retry-persist-"), "reactor.json");
+    let nowMs = 1_000_000;
+    const first = new CaptainReactor({
+      statePath,
+      now: () => nowMs,
+      schedule: () => () => {},
+      onWake: () => Promise.reject(new Error("transient")),
+    });
+    try {
+      const result = first.ingestReport("cap-retry-persist", {
+        workerThreadId: "worker-rp",
+        runId: "run-rp",
+        kind: "failed",
+        summary: "Persist retry deadline",
+      });
+      expect(result.action).toBe("wake");
+      await flushMicrotasks();
+      expect(first.pendingCount("cap-retry-persist")).toBe(1);
+    } finally {
+      first.dispose();
+    }
+    const persisted = JSON.parse(NodeFs.readFileSync(statePath, "utf8")) as {
+      captains: Record<string, { pending?: { failures?: number; nextRetryAt?: number } }>;
+    };
+    expect(persisted.captains["cap-retry-persist"]?.pending?.failures).toBe(1);
+    expect(persisted.captains["cap-retry-persist"]?.pending?.nextRetryAt).toBe(
+      1_000_000 + WAKE_RETRY_BASE_MS,
+    );
+
+    nowMs = 1_000_000 + WAKE_RETRY_BASE_MS - 1;
+    const wakes: Array<CaptainReportBatch> = [];
+    const reloaded = new CaptainReactor({
+      statePath,
+      now: () => nowMs,
+      schedule: () => () => {},
+      onWake: (_captainId, batch) => {
+        wakes.push(batch);
+      },
+    });
+    try {
+      expect(reloaded.pendingCount("cap-retry-persist")).toBe(1);
+      expect(reloaded.sweepPendingWakes()).toBe(0);
+      expect(wakes).toHaveLength(0);
+      nowMs = 1_000_000 + WAKE_RETRY_BASE_MS;
+      expect(reloaded.sweepPendingWakes()).toBe(1);
+      expect(wakes).toHaveLength(1);
+      expect(reloaded.pendingCount("cap-retry-persist")).toBe(0);
+      expect(reloaded.hopCount("cap-retry-persist")).toBe(1);
+    } finally {
+      reloaded.dispose();
+    }
+  });
+
+  it("does not count deferred wakes as failures and sweeps them once unblocked", async () => {
+    const statePath = NodePath.join(makeTempDir("captains-deferred-"), "reactor.json");
+    let nowMs = 1_000_000;
+    let blocked = true;
+    const timers: Array<{ readonly fn: () => void; readonly at: number; cancelled: boolean }> = [];
+    const schedule = (fn: () => void, ms: number) => {
+      const timer = { fn, at: nowMs + Math.max(0, ms), cancelled: false };
+      timers.push(timer);
+      return () => {
+        timer.cancelled = true;
+      };
+    };
+    const wakes: Array<CaptainReportBatch> = [];
+    const reactor = new CaptainReactor({
+      statePath,
+      now: () => nowMs,
+      schedule,
+      quietWindowMs: 100,
+      hardCapMs: 500,
+      onWake: (_captainId, batch) => {
+        if (blocked) return Promise.reject(new Error("captain_wake_deferred_queued_run"));
+        wakes.push(batch);
+      },
+    });
+    try {
+      const result = reactor.ingestReport("cap-deferred", {
+        workerThreadId: "worker-def",
+        runId: "run-def",
+        kind: "completed",
+        summary: "Deferred behind queued run",
+      });
+      expect(result.action).toBe("coalescing");
+      const due = timers.filter((timer) => !timer.cancelled).sort((a, b) => a.at - b.at)[0];
+      expect(due).toBeDefined();
+      if (due === undefined) return;
+      nowMs = due.at;
+      due.cancelled = true;
+      due.fn();
+      await flushMicrotasks();
+      expect(reactor.pendingCount("cap-deferred")).toBe(1);
+      expect(reactor.hopCount("cap-deferred")).toBe(0);
+      const persisted = JSON.parse(NodeFs.readFileSync(statePath, "utf8")) as {
+        captains: Record<string, { pending?: { failures?: number; nextRetryAt?: number } }>;
+      };
+      expect(persisted.captains["cap-deferred"]?.pending?.failures ?? 0).toBe(0);
+      expect(persisted.captains["cap-deferred"]?.pending?.nextRetryAt).toBeUndefined();
+
+      blocked = false;
+      nowMs = 1_000_000 + 500;
+      expect(reactor.sweepPendingWakes()).toBe(1);
+      expect(wakes).toHaveLength(1);
+      expect(reactor.pendingCount("cap-deferred")).toBe(0);
+      expect(reactor.hopCount("cap-deferred")).toBe(1);
+    } finally {
+      reactor.dispose();
+    }
+  });
 });
 
 describe("stall watchdog", () => {
@@ -1621,6 +1800,89 @@ describe("captain registry", () => {
       expect(reloaded.get(created.id)?.coordinatorBoundAt).toBe(rebound.coordinatorBoundAt);
       const unbound = await registry.update(created.id, { coordinatorThreadId: null });
       expect(unbound.coordinatorBoundAt).toBeUndefined();
+    } finally {
+      registry.reactor.dispose();
+    }
+  });
+
+  it("rearms persisted pending reports when a wake handler attaches after startup", async () => {
+    const stateDir = makeTempDir("captains-startup-race-");
+    const statePath = NodePath.join(stateDir, "captains-reactor.json");
+    let nowMs = 1_000_000;
+    const first = new CaptainReactor({
+      statePath,
+      now: () => nowMs,
+      quietWindowMs: 100,
+      hardCapMs: 500,
+      schedule: () => () => {},
+      onWake: () => {},
+    });
+    try {
+      const result = first.ingestReport("cap-startup", {
+        workerThreadId: "worker-startup",
+        runId: "run-startup",
+        kind: "completed",
+        summary: "Persisted before wake handler attaches",
+      });
+      expect(result.action).toBe("coalescing");
+    } finally {
+      first.dispose();
+    }
+    nowMs = 1_010_000;
+    const timers: Array<{ readonly fn: () => void; readonly at: number; cancelled: boolean }> = [];
+    const registry = new CaptainRegistry({
+      stateDir,
+      now: () => nowMs,
+      schedule: (fn, ms) => {
+        const timer = { fn, at: nowMs + Math.max(0, ms), cancelled: false };
+        timers.push(timer);
+        return () => {
+          timer.cancelled = true;
+        };
+      },
+    });
+    try {
+      expect(registry.reactor.pendingCount("cap-startup")).toBe(1);
+      for (const timer of [...timers]) {
+        if (timer.cancelled) continue;
+        timer.cancelled = true;
+        timer.fn();
+      }
+      await flushMicrotasks();
+      expect(registry.reactor.pendingCount("cap-startup")).toBe(1);
+      const wakes: Array<CaptainReportBatch> = [];
+      registry.setWakeHandler((_captainId, batch) => {
+        wakes.push(batch);
+      });
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]?.reports[0]?.content).toContain("Persisted before wake handler attaches");
+      expect(registry.reactor.pendingCount("cap-startup")).toBe(0);
+    } finally {
+      registry.reactor.dispose();
+    }
+  });
+
+  it("exposes seen report checks through the registry", async () => {
+    const stateDir = makeTempDir("captains-seen-registry-");
+    const botsRoot = makeTempDir("captains-seen-bots-");
+    const registry = new CaptainRegistry({
+      stateDir,
+      botsRoot,
+      schedule: () => () => {},
+    });
+    try {
+      const created = await registry.create({ name: "Ada" });
+      const result = registry.ingestReport(created.id, {
+        workerThreadId: "worker-reg",
+        runId: "run-reg",
+        kind: "completed",
+        summary: "Registry seen check",
+      });
+      expect(result.action).toBe("coalescing");
+      expect(registry.hasSeenReport(created.id, "worker-reg", "run-reg", "completed")).toBe(true);
+      expect(registry.hasSeenReport(created.id, "worker-other", "run-other", "completed")).toBe(
+        false,
+      );
     } finally {
       registry.reactor.dispose();
     }

@@ -21,6 +21,7 @@ import {
 import { buildCaptainTurn1Charter } from "./botPrompts.ts";
 import {
   CaptainReactor,
+  DEFERRED_WAKE_HANDLER_ERROR,
   type CaptainReactorSchedule,
   type CaptainStallEvaluationResult,
   type CaptainStallWorkerInput,
@@ -216,7 +217,7 @@ export class CaptainRegistry {
         ...(options.schedule === undefined ? {} : { schedule: options.schedule }),
         onWake: (captainId, batch) => {
           const handler = this.wakeHandler;
-          if (handler === undefined) throw new Error("captain_wake_handler_unavailable");
+          if (handler === undefined) throw new Error(DEFERRED_WAKE_HANDLER_ERROR);
           return handler(captainId, batch);
         },
       });
@@ -225,6 +226,7 @@ export class CaptainRegistry {
 
   setWakeHandler(onWake: CaptainWakeHandler | undefined): void {
     this.wakeHandler = onWake;
+    if (onWake !== undefined) this.reactor.rearmPendingWakes();
   }
 
   subscribe(listener: (event: CaptainRegistryChangeEvent) => void): () => void {
@@ -884,6 +886,23 @@ export class CaptainRegistry {
   ): void {
     this.require(captainId);
     this.reactor.commitUserTurnPiggyback(captainId, deliveredKeys, options);
+  }
+
+  rearmPendingWakes(): number {
+    return this.reactor.rearmPendingWakes();
+  }
+
+  sweepPendingWakes(nowOverride?: number): number {
+    return this.reactor.sweepPendingWakes(nowOverride);
+  }
+
+  hasSeenReport(
+    captainId: string,
+    workerThreadId: string,
+    runId: string,
+    kind: string,
+  ): boolean {
+    return this.reactor.hasSeenReport(captainId, workerThreadId, runId, kind);
   }
 
   resumePendingWake(captainId: string): void {

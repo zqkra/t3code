@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { afterEach, describe, expect, it } from "vite-plus/test";
 import * as Context from "effect/Context";
@@ -24,6 +24,7 @@ import {
   PAIR_RATE_LIMIT,
   PAIR_RATE_WINDOW_MS,
   STALL_MS,
+  WAKE_RETRY_BASE_MS,
 } from "./captainReactor.ts";
 import {
   CaptainRegistry,
@@ -111,6 +112,115 @@ function createManualClock(startMs = 1_000_000): ManualClock {
 interface WakeRecord {
   readonly captainId: string;
   readonly batch: CaptainReportBatch;
+}
+
+interface ReactorTestHarness {
+  readonly baseDir: string;
+  readonly stateDir: string;
+  readonly botsRoot: string;
+  readonly clock: ManualClock;
+  readonly registry: CaptainRegistry;
+  readonly dispatches: Array<Record<string, unknown>>;
+}
+
+async function runReactorHarness<T>(
+  options: {
+    readonly prefix: string;
+    readonly clockStartMs: number;
+    readonly findThread?: (threadId: ThreadId) => Effect.Effect<unknown>;
+    readonly getThreadRecords: (
+      threadId: ThreadId,
+      fields: ReadonlyArray<string>,
+      filter?: unknown,
+    ) => Effect.Effect<unknown>;
+    readonly reactorOptions?: Parameters<typeof CaptainOrchestrationReactor.layerWithOptions>[0];
+  },
+  body: (
+    harness: ReactorTestHarness & {
+      readonly reactor: CaptainOrchestrationReactor.CaptainOrchestrationReactor["Service"];
+    },
+  ) => Effect.Effect<T>,
+): Promise<T> {
+  const baseDir = makeTempDir(options.prefix);
+  const botsRoot = NodePath.join(baseDir, "bots");
+  const stateDir = NodePath.join(baseDir, "userdata");
+  process.env.T3_CAPTAINS_BOTS_DIR = botsRoot;
+  const clock = createManualClock(options.clockStartMs);
+  resetCaptainRegistryCache(stateDir);
+  const registry = getCaptainRegistry(stateDir, {
+    now: clock.now,
+    schedule: clock.schedule,
+  });
+  const dispatches: Array<Record<string, unknown>> = [];
+  const projectionStub = {
+    findThread: options.findThread ?? (() => Effect.succeed(null)),
+    getThreadRecords: options.getThreadRecords,
+  } as unknown as ProjectionStore.ProjectionStoreV2Shape;
+  const engineStub = {
+    dispatch: (command: Record<string, unknown>) => {
+      dispatches.push(command);
+      return Effect.succeed({ sequence: 1, storedEvents: [] });
+    },
+    streamReactorEvents: () => Stream.empty,
+  } as unknown as Orchestrator.OrchestratorV2Shape;
+  const configLayer = ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  );
+  const reactorLayer = CaptainOrchestrationReactor.layerWithOptions({
+    ...(options.reactorOptions ?? {}),
+    now: clock.now,
+  }).pipe(
+    Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, engineStub)),
+    Layer.provide(Layer.succeed(ProjectionStore.ProjectionStoreV2, projectionStub)),
+    Layer.provide(configLayer),
+  );
+  try {
+    return await Effect.runPromise(
+      Effect.scoped(
+        Effect.gen(function* () {
+          const context = yield* Layer.build(reactorLayer);
+          const reactor = Context.get(
+            context,
+            CaptainOrchestrationReactor.CaptainOrchestrationReactor,
+          );
+          return yield* body({
+            baseDir,
+            stateDir,
+            botsRoot,
+            clock,
+            registry,
+            dispatches,
+            reactor,
+          });
+        }),
+      ),
+    );
+  } finally {
+    registry.reactor.dispose();
+  }
+}
+
+function coordinatorRunUpdatedEvent(
+  coordinatorThreadId: string,
+  run: {
+    readonly id: string;
+    readonly status: string;
+    readonly ordinal: number;
+    readonly startedAt: string | null;
+  },
+): OrchestrationV2DomainEvent {
+  return {
+    type: "run.updated",
+    threadId: ThreadId.make(coordinatorThreadId),
+    payload: {
+      id: RunId.make(run.id),
+      status: run.status,
+      ordinal: run.ordinal,
+      startedAt: run.startedAt,
+      requestedAt: run.startedAt ?? new Date(0).toISOString(),
+      completedAt: null,
+    },
+  } as unknown as OrchestrationV2DomainEvent;
 }
 
 function makeRegistry(
@@ -1699,7 +1809,7 @@ describe("captain orchestration reactor end to end", () => {
             );
 
             failDispatch = false;
-            clock.advance(5_000);
+            clock.advance(WAKE_RETRY_BASE_MS);
             for (let index = 0; index < 5; index += 1) {
               yield* Effect.promise(() => Promise.resolve());
             }
@@ -2188,6 +2298,469 @@ describe("captain orchestration reactor end to end", () => {
     } finally {
       registry.reactor.dispose();
     }
+  });
+
+  it("auto-resumes failed and interrupted coordinator runs once with idempotent command ids", async () => {
+    const startedAt = new Date(7_500_000).toISOString();
+    let currentRun = {
+      id: "run-failed",
+      status: "failed",
+      ordinal: 1,
+      startedAt,
+    };
+    await runReactorHarness(
+      {
+        prefix: "captains-e2e-auto-resume-",
+        clockStartMs: 7_500_000,
+        reactorOptions: { coordinatorAutoResumeDelayMs: 0 },
+        getThreadRecords: (threadId, fields) => {
+          if (threadId !== ThreadId.make("coord-auto")) return Effect.succeed({});
+          if (fields.includes("runs")) {
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make(currentRun.id),
+                  ordinal: currentRun.ordinal,
+                  status: currentRun.status,
+                  startedAt: currentRun.startedAt,
+                },
+              ],
+            });
+          }
+          if (fields.includes("turnItems")) return Effect.succeed({ turnItems: [] });
+          return Effect.succeed({});
+        },
+      },
+      (harness) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            harness.registry.create({
+              id: "ada",
+              name: "Ada",
+              coordinatorThreadId: "coord-auto",
+            }),
+          );
+          const failedEvent = coordinatorRunUpdatedEvent("coord-auto", currentRun);
+          yield* harness.reactor.handle(failedEvent);
+          expect(harness.dispatches).toHaveLength(1);
+          expect(harness.dispatches[0]).toMatchObject({
+            type: "message.dispatch",
+            threadId: ThreadId.make("coord-auto"),
+            commandId: CommandId.make("server:captain-auto-resume:ada:run-failed"),
+            messageId: MessageId.make("message:captain-auto-resume:ada:run-failed"),
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            attachments: [],
+          });
+          expect(String(harness.dispatches[0]!.text)).toContain("Kind: coordinator_auto_resume");
+          yield* harness.reactor.handle(failedEvent);
+          expect(harness.dispatches).toHaveLength(1);
+
+          currentRun = {
+            id: "run-interrupted",
+            status: "interrupted",
+            ordinal: 2,
+            startedAt,
+          };
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-auto", currentRun));
+          expect(harness.dispatches).toHaveLength(2);
+          expect(harness.dispatches[1]).toMatchObject({
+            commandId: CommandId.make("server:captain-auto-resume:ada:run-interrupted"),
+          });
+        }),
+    );
+  });
+
+  it("never auto-resumes a coordinator run stopped by a run_interrupt_request", async () => {
+    const startedAt = new Date(7_600_000).toISOString();
+    const currentRun = {
+      id: "run-stopped",
+      status: "interrupted",
+      ordinal: 1,
+      startedAt,
+    };
+    await runReactorHarness(
+      {
+        prefix: "captains-e2e-auto-resume-human-stop-",
+        clockStartMs: 7_600_000,
+        reactorOptions: { coordinatorAutoResumeDelayMs: 0 },
+        getThreadRecords: (threadId, fields) => {
+          if (threadId !== ThreadId.make("coord-human-stop")) return Effect.succeed({});
+          if (fields.includes("runs")) {
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make(currentRun.id),
+                  ordinal: currentRun.ordinal,
+                  status: currentRun.status,
+                  startedAt: currentRun.startedAt,
+                },
+              ],
+            });
+          }
+          if (fields.includes("turnItems")) {
+            return Effect.succeed({
+              turnItems: [{ type: "run_interrupt_request", message: "Stopped by user" }],
+            });
+          }
+          return Effect.succeed({});
+        },
+      },
+      (harness) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            harness.registry.create({
+              id: "ada",
+              name: "Ada",
+              coordinatorThreadId: "coord-human-stop",
+            }),
+          );
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-human-stop", currentRun));
+          expect(harness.dispatches).toHaveLength(0);
+        }),
+    );
+  });
+
+  it("never auto-resumes coordinator runs blocked by usage or auth errors", async () => {
+    const startedAt = new Date(7_700_000).toISOString();
+    let currentRun = {
+      id: "run-usage-limit",
+      status: "failed",
+      ordinal: 1,
+      startedAt,
+    };
+    let errorMessage = "You have hit your usage limit; resets at 5pm";
+    await runReactorHarness(
+      {
+        prefix: "captains-e2e-auto-resume-nonrecoverable-",
+        clockStartMs: 7_700_000,
+        reactorOptions: { coordinatorAutoResumeDelayMs: 0 },
+        getThreadRecords: (threadId, fields) => {
+          if (threadId !== ThreadId.make("coord-blocked")) return Effect.succeed({});
+          if (fields.includes("runs")) {
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make(currentRun.id),
+                  ordinal: currentRun.ordinal,
+                  status: currentRun.status,
+                  startedAt: currentRun.startedAt,
+                },
+              ],
+            });
+          }
+          if (fields.includes("turnItems")) {
+            return Effect.succeed({
+              turnItems: [{ type: "error", failure: { message: errorMessage, code: null } }],
+            });
+          }
+          return Effect.succeed({});
+        },
+      },
+      (harness) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            harness.registry.create({
+              id: "ada",
+              name: "Ada",
+              coordinatorThreadId: "coord-blocked",
+            }),
+          );
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-blocked", currentRun));
+          expect(harness.dispatches).toHaveLength(0);
+
+          currentRun = {
+            id: "run-auth",
+            status: "failed",
+            ordinal: 2,
+            startedAt,
+          };
+          errorMessage = "Authentication required: refresh token revoked";
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-blocked", currentRun));
+          expect(harness.dispatches).toHaveLength(0);
+
+          currentRun = {
+            id: "run-billing",
+            status: "failed",
+            ordinal: 3,
+            startedAt,
+          };
+          errorMessage = "Payment required: insufficient credits";
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-blocked", currentRun));
+          expect(harness.dispatches).toHaveLength(0);
+          expect(
+            CaptainOrchestrationReactor.isNonRecoverableCoordinatorError("429 Too Many Requests"),
+          ).toBe(true);
+          expect(
+            CaptainOrchestrationReactor.isNonRecoverableCoordinatorError(
+              "temporary transport drop",
+            ),
+          ).toBe(false);
+        }),
+    );
+  });
+
+  it("caps consecutive auto-resumes and resets the cap after a completed coordinator run", async () => {
+    const startedAt = new Date(7_800_000).toISOString();
+    let currentRun = {
+      id: "run-fail-1",
+      status: "failed",
+      ordinal: 1,
+      startedAt,
+    };
+    await runReactorHarness(
+      {
+        prefix: "captains-e2e-auto-resume-cap-",
+        clockStartMs: 7_800_000,
+        reactorOptions: { coordinatorAutoResumeDelayMs: 0, maxCoordinatorAutoResumes: 2 },
+        getThreadRecords: (threadId, fields) => {
+          if (threadId !== ThreadId.make("coord-cap")) return Effect.succeed({});
+          if (fields.includes("runs")) {
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make(currentRun.id),
+                  ordinal: currentRun.ordinal,
+                  status: currentRun.status,
+                  startedAt: currentRun.startedAt,
+                },
+              ],
+            });
+          }
+          if (fields.includes("turnItems")) return Effect.succeed({ turnItems: [] });
+          return Effect.succeed({});
+        },
+      },
+      (harness) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            harness.registry.create({
+              id: "ada",
+              name: "Ada",
+              coordinatorThreadId: "coord-cap",
+            }),
+          );
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-cap", currentRun));
+          expect(harness.dispatches).toHaveLength(1);
+
+          currentRun = { id: "run-fail-2", status: "failed", ordinal: 2, startedAt };
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-cap", currentRun));
+          expect(harness.dispatches).toHaveLength(2);
+
+          currentRun = { id: "run-fail-3", status: "failed", ordinal: 3, startedAt };
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-cap", currentRun));
+          expect(harness.dispatches).toHaveLength(2);
+
+          currentRun = { id: "run-completed", status: "completed", ordinal: 4, startedAt };
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-cap", currentRun));
+          expect(harness.dispatches).toHaveLength(2);
+
+          currentRun = { id: "run-fail-4", status: "failed", ordinal: 5, startedAt };
+          yield* harness.reactor.handle(coordinatorRunUpdatedEvent("coord-cap", currentRun));
+          expect(harness.dispatches).toHaveLength(3);
+          expect(harness.dispatches[2]).toMatchObject({
+            commandId: CommandId.make("server:captain-auto-resume:ada:run-fail-4"),
+          });
+        }),
+    );
+  });
+
+  it("does not auto-resume when a queued or newer coordinator run already exists", async () => {
+    const startedAt = new Date(7_900_000).toISOString();
+    let currentRun = { id: "run-failed-active", status: "failed", ordinal: 1, startedAt };
+    let coordinatorRuns = [
+      {
+        id: RunId.make("run-failed-active"),
+        ordinal: 1,
+        status: "failed",
+        startedAt,
+      },
+      { id: RunId.make("run-queued"), ordinal: 2, status: "queued", startedAt: null },
+    ];
+    await runReactorHarness(
+      {
+        prefix: "captains-e2e-auto-resume-blocked-run-",
+        clockStartMs: 7_900_000,
+        reactorOptions: { coordinatorAutoResumeDelayMs: 0 },
+        getThreadRecords: (threadId, fields) => {
+          if (threadId !== ThreadId.make("coord-blocked-run")) return Effect.succeed({});
+          if (fields.includes("runs")) return Effect.succeed({ runs: coordinatorRuns });
+          if (fields.includes("turnItems")) return Effect.succeed({ turnItems: [] });
+          return Effect.succeed({});
+        },
+      },
+      (harness) =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() =>
+            harness.registry.create({
+              id: "ada",
+              name: "Ada",
+              coordinatorThreadId: "coord-blocked-run",
+            }),
+          );
+          yield* harness.reactor.handle(
+            coordinatorRunUpdatedEvent("coord-blocked-run", currentRun),
+          );
+          expect(harness.dispatches).toHaveLength(0);
+
+          currentRun = { id: "run-failed-newer", status: "failed", ordinal: 2, startedAt };
+          coordinatorRuns = [
+            {
+              id: RunId.make("run-failed-newer"),
+              ordinal: 2,
+              status: "failed",
+              startedAt,
+            },
+            {
+              id: RunId.make("run-newer-completed"),
+              ordinal: 3,
+              status: "completed",
+              startedAt,
+            },
+          ];
+          yield* harness.reactor.handle(
+            coordinatorRunUpdatedEvent("coord-blocked-run", currentRun),
+          );
+          expect(harness.dispatches).toHaveLength(0);
+        }),
+    );
+  });
+
+  it("reconciles orphaned terminal workers after the last coordinator completion without replaying old or seen reports", async () => {
+    const baseNow = Date.now() + 60_000;
+    const coordinatorThreadId = "coord-reconcile";
+    let workerSeenDetailReads = 0;
+    const at = (offsetMs: number) => new Date(baseNow + offsetMs).toISOString();
+    const threadForWorker = (workerId: string, relationshipToParent: string | null = null) => ({
+      lineage: {
+        parentThreadId: coordinatorThreadId,
+        relationshipToParent,
+        rootThreadId: coordinatorThreadId,
+      },
+      title: `Worker ${workerId}`,
+      deletedAt: null,
+      updatedAt: at(-1_000),
+    });
+    await runReactorHarness(
+      {
+        prefix: "captains-e2e-reconcile-orphans-",
+        clockStartMs: baseNow,
+        findThread: (threadId) => {
+          if (threadId === ThreadId.make("worker-deleted")) {
+            return Effect.succeed({
+              ...threadForWorker("worker-deleted"),
+              deletedAt: at(-1_000),
+            });
+          }
+          if (
+            ["worker-missed", "worker-old", "worker-seen", "worker-subagent"].includes(threadId)
+          ) {
+            return Effect.succeed(
+              threadForWorker(threadId, threadId === "worker-subagent" ? "subagent" : null),
+            );
+          }
+          return Effect.succeed(null);
+        },
+        getThreadRecords: (threadId, fields) => {
+          if (threadId === ThreadId.make(coordinatorThreadId) && fields.includes("runs")) {
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make("coordinator-run"),
+                  ordinal: 1,
+                  status: "completed",
+                  requestedAt: at(-11_000),
+                  startedAt: at(-11_000),
+                  completedAt: at(-10_000),
+                },
+              ],
+            });
+          }
+          if (
+            threadId === ThreadId.make("worker-seen") &&
+            (fields.includes("turnItems") || fields.includes("messages"))
+          ) {
+            workerSeenDetailReads += 1;
+          }
+          if (fields.includes("runs")) {
+            const finishedOffsets: Record<string, number> = {
+              "worker-missed": -5_000,
+              "worker-old": -20_000,
+              "worker-seen": -4_000,
+              "worker-subagent": -5_000,
+              "worker-deleted": -5_000,
+            };
+            const offset = finishedOffsets[threadId];
+            if (offset === undefined) return Effect.succeed({});
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make(`run-${threadId}`),
+                  ordinal: 1,
+                  status: "completed",
+                  requestedAt: at(offset - 1_000),
+                  startedAt: at(offset - 1_000),
+                  completedAt: at(offset),
+                },
+              ],
+            });
+          }
+          if (threadId === ThreadId.make("worker-missed") && fields.includes("turnItems")) {
+            return Effect.succeed({
+              turnItems: [
+                {
+                  type: "assistant_message",
+                  text: "Missed worker finished overnight",
+                },
+              ],
+            });
+          }
+          if (fields.includes("turnItems")) return Effect.succeed({ turnItems: [] });
+          if (fields.includes("messages")) return Effect.succeed({ messages: [] });
+          return Effect.succeed({});
+        },
+      },
+      (harness) =>
+        Effect.gen(function* () {
+          const captain = yield* Effect.promise(() =>
+            harness.registry.create({
+              id: "ada",
+              name: "Ada",
+              coordinatorThreadId,
+              internalThreadIds: [
+                "worker-missed",
+                "worker-old",
+                "worker-seen",
+                "worker-subagent",
+                "worker-deleted",
+              ],
+            }),
+          );
+          harness.registry.ingestReport(captain.id, {
+            workerThreadId: "worker-seen",
+            runId: "run-worker-seen",
+            kind: "completed",
+            summary: "Already seen report",
+          });
+          expect(harness.registry.reactor.pendingCount(captain.id)).toBe(1);
+
+          yield* harness.reactor.reconcileOrphanedWorkers();
+          expect(harness.registry.reactor.pendingCount(captain.id)).toBe(2);
+          const payload = harness.registry.reactor.pendingPayload(captain.id) ?? "";
+          expect(payload).toContain("worker-missed");
+          expect(payload).toContain("Missed worker finished overnight");
+          expect(payload).toContain("Already seen report");
+          expect(payload).not.toContain("worker-old");
+          expect(payload).not.toContain("worker-subagent");
+          expect(payload).not.toContain("worker-deleted");
+          expect(payload.split("Already seen report").length - 1).toBe(1);
+          expect(workerSeenDetailReads).toBe(0);
+
+          yield* harness.reactor.reconcileOrphanedWorkers();
+          expect(harness.registry.reactor.pendingCount(captain.id)).toBe(2);
+        }),
+    );
   });
 
   it("keeps nudge retry windows bounded and uses the reactor pause defaults", () => {

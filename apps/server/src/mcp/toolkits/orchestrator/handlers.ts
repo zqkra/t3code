@@ -111,7 +111,7 @@ const handlers = {
     (input) => input.scheduledTaskId === undefined,
     McpToolAccess.startsThreads(
       () => ({}),
-      ({ prompt, schedule, ...input }) =>
+      ({ prompt, schedule, gateScript, ...input }) =>
         Effect.gen(function* () {
           if (prompt === undefined || schedule === undefined) {
             return yield* new OrchestratorMcpFailure({
@@ -121,7 +121,12 @@ const handlers = {
           }
           const scope = yield* McpInvocationContext.McpInvocationContext;
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-          return yield* service.scheduleTask(scope, { ...input, prompt, schedule });
+          return yield* service.scheduleTask(scope, {
+            ...input,
+            prompt,
+            schedule,
+            ...(typeof gateScript === "string" ? { gateScript } : {}),
+          });
         }),
       // A scheduled run starts long after its caller, with nothing to carry the link.
       { refused: "schedule tasks in this environment" },
@@ -136,6 +141,7 @@ const handlers = {
         freshSession,
         bindToCurrentThread,
         sendMode,
+        gateScript,
       }) =>
         Effect.gen(function* () {
           if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
@@ -150,6 +156,7 @@ const handlers = {
             freshSession,
             bindToCurrentThread,
             sendMode,
+            ...(gateScript === undefined ? {} : { gateScript }),
           });
         }),
     ),

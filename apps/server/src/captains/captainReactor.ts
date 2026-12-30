@@ -27,7 +27,9 @@ export const MAX_STALL_PREVIEW_CHARS = 1_500;
 export const MAX_SEEN_KEYS = 1_000;
 export const MAX_SEEN_HASHES = 500;
 export const MAX_PENDING_REPORTS = 500;
-export const MAX_WAKE_RETRIES = 3;
+export const MAX_WAKE_RETRIES = 5;
+export const WAKE_RETRY_BASE_MS = 10_000;
+export const WAKE_RETRY_MAX_MS = 160_000;
 
 const ACTIVE_STATUSES = new Set([
   "running",
@@ -88,6 +90,8 @@ export interface CaptainReactorOptions {
   readonly schedule?: CaptainReactorSchedule;
   readonly onWake?: (captainId: string, batch: CaptainReportBatch) => void | Promise<void>;
   readonly statePath?: string;
+  readonly wakeRetryBaseMs?: number;
+  readonly wakeRetryMaxMs?: number;
 }
 
 const defaultSchedule: CaptainReactorSchedule = (fn, ms) => {
@@ -111,6 +115,7 @@ interface PersistedPendingBatch {
   readonly firstAt: number;
   readonly lastAt: number;
   readonly failures?: number;
+  readonly nextRetryAt?: number;
 }
 
 interface PersistedCaptainState {
@@ -142,6 +147,7 @@ interface CaptainState {
   lastWorkersStateHash: string | null;
   pending: PendingBatch | undefined;
   wakeFailures: number;
+  nextRetryAt: number | null;
   inFlight: ReadonlyArray<RichCaptainReport>;
   readonly pairWakeTimes: Map<string, Array<number>>;
 }
@@ -182,6 +188,7 @@ const hashText = (value: string): string =>
   NodeCrypto.createHash("sha256").update(value, "utf8").digest("hex");
 
 const DEFERRED_WAKE_ERROR = "captain_wake_deferred_queued_run";
+export const DEFERRED_WAKE_HANDLER_ERROR = "captain_wake_deferred_handler_unavailable";
 
 const errorText = (error: unknown): string => {
   if (error instanceof Error) {
@@ -209,8 +216,10 @@ const errorText = (error: unknown): string => {
   return "unknown error";
 };
 
-const isDeferredWakeError = (error: unknown): boolean =>
-  errorText(error).includes(DEFERRED_WAKE_ERROR);
+const isDeferredWakeError = (error: unknown): boolean => {
+  const text = errorText(error);
+  return text.includes(DEFERRED_WAKE_ERROR) || text.includes(DEFERRED_WAKE_HANDLER_ERROR);
+};
 
 const isPersistedReport = (value: unknown): value is RichCaptainReport => {
   if (typeof value !== "object" || value === null) return false;
@@ -431,6 +440,8 @@ export class CaptainReactor {
   private readonly schedule: CaptainReactorSchedule;
   private readonly onWake: CaptainReactorOptions["onWake"];
   private readonly statePath: string | undefined;
+  private readonly wakeRetryBaseMs: number;
+  private readonly wakeRetryMaxMs: number;
   private readonly states = new Map<string, CaptainState>();
   private readonly nudgeMarks = new Map<string, number>();
 
@@ -444,6 +455,8 @@ export class CaptainReactor {
     this.schedule = options.schedule ?? defaultSchedule;
     this.onWake = options.onWake;
     this.statePath = options.statePath;
+    this.wakeRetryBaseMs = Math.max(0, options.wakeRetryBaseMs ?? WAKE_RETRY_BASE_MS);
+    this.wakeRetryMaxMs = Math.max(0, options.wakeRetryMaxMs ?? WAKE_RETRY_MAX_MS);
     this.loadPersistedState();
   }
 
@@ -460,6 +473,7 @@ export class CaptainReactor {
         lastWorkersStateHash: null,
         pending: undefined,
         wakeFailures: 0,
+        nextRetryAt: null,
         inFlight: [],
         pairWakeTimes: new Map(),
       };
@@ -541,17 +555,28 @@ export class CaptainReactor {
             Number.isFinite(persistedPending.failures)
               ? Math.max(0, Math.floor(persistedPending.failures))
               : 0;
+          state.nextRetryAt =
+            typeof persistedPending.nextRetryAt === "number" &&
+            Number.isFinite(persistedPending.nextRetryAt)
+              ? persistedPending.nextRetryAt
+              : null;
           const nowMs = this.now();
-          this.scheduleQuietFlush(
-            captainId,
-            state,
-            state.pending.lastAt + this.quietWindowMs - nowMs,
-          );
-          this.scheduleHardCapFlush(
-            captainId,
-            state,
-            state.pending.firstAt + this.hardCapMs - nowMs,
-          );
+          if (state.wakeFailures <= MAX_WAKE_RETRIES) {
+            if (state.nextRetryAt !== null) {
+              this.scheduleQuietFlush(captainId, state, state.nextRetryAt - nowMs);
+            } else {
+              this.scheduleQuietFlush(
+                captainId,
+                state,
+                state.pending.lastAt + this.quietWindowMs - nowMs,
+              );
+              this.scheduleHardCapFlush(
+                captainId,
+                state,
+                state.pending.firstAt + this.hardCapMs - nowMs,
+              );
+            }
+          }
         }
       }
     }
@@ -606,6 +631,7 @@ export class CaptainReactor {
                 firstAt: pendingFirstAt ?? this.now(),
                 lastAt: pendingLastAt ?? pendingFirstAt ?? this.now(),
                 ...(state.wakeFailures === 0 ? {} : { failures: state.wakeFailures }),
+                ...(state.nextRetryAt === null ? {} : { nextRetryAt: state.nextRetryAt }),
               },
             }),
       };
@@ -784,6 +810,7 @@ export class CaptainReactor {
       if (this.states.get(captainId) !== state) return;
       removeInFlight();
       state.wakeFailures = 0;
+      state.nextRetryAt = null;
       this.persistState();
     };
     const fail = (error?: unknown) => {
@@ -829,26 +856,50 @@ export class CaptainReactor {
       combined.length > MAX_PENDING_REPORTS
         ? combined.slice(combined.length - MAX_PENDING_REPORTS)
         : combined;
-    const firstAt = existing?.firstAt ?? nowMs;
-    const lastAt = existing?.lastAt ?? nowMs;
+    const reportTimes = reports
+      .map((report) => Date.parse(report.receivedAt))
+      .filter((time) => Number.isFinite(time));
+    const fallbackFirstAt = reportTimes.length > 0 ? Math.min(...reportTimes) : nowMs;
+    const fallbackLastAt = reportTimes.length > 0 ? Math.max(...reportTimes) : nowMs;
+    const firstAt = existing?.firstAt ?? fallbackFirstAt;
+    const lastAt = existing?.lastAt ?? fallbackLastAt;
     this.clearPendingTimers(existing);
-    if (options.countFailure) state.wakeFailures += 1;
-    state.pending = {
-      reports: capped,
-      firstAt,
-      lastAt,
-      quietCancel: undefined,
-      hardCancel: undefined,
-      quietGeneration: 0,
-      hardGeneration: 0,
-    };
-    const shouldRetry =
-      options.countFailure
-        ? state.wakeFailures <= MAX_WAKE_RETRIES && state.hops < this.maxHops
-        : state.hops < this.maxHops;
-    if (shouldRetry) {
-      this.scheduleQuietFlush(captainId, state, this.quietWindowMs);
-      this.scheduleHardCapFlush(captainId, state);
+    if (options.countFailure) {
+      state.wakeFailures += 1;
+      const delayMs = Math.min(
+        this.wakeRetryBaseMs * 2 ** Math.max(0, state.wakeFailures - 1),
+        this.wakeRetryMaxMs,
+      );
+      state.nextRetryAt = nowMs + delayMs;
+      state.pending = {
+        reports: capped,
+        firstAt,
+        lastAt,
+        quietCancel: undefined,
+        hardCancel: undefined,
+        quietGeneration: 0,
+        hardGeneration: 0,
+      };
+      const shouldRetry =
+        state.wakeFailures <= MAX_WAKE_RETRIES && state.hops < this.maxHops;
+      if (shouldRetry) {
+        this.scheduleQuietFlush(captainId, state, delayMs);
+      }
+    } else {
+      state.nextRetryAt = null;
+      state.pending = {
+        reports: capped,
+        firstAt,
+        lastAt,
+        quietCancel: undefined,
+        hardCancel: undefined,
+        quietGeneration: 0,
+        hardGeneration: 0,
+      };
+      if (state.hops < this.maxHops) {
+        this.scheduleQuietFlush(captainId, state, this.quietWindowMs);
+        this.scheduleHardCapFlush(captainId, state);
+      }
     }
     this.persistState();
   }
@@ -943,6 +994,7 @@ export class CaptainReactor {
       addBoundedSeen(state.seenKeys, report.idempotencyKey, MAX_SEEN_KEYS);
       if (hasContent) addBoundedSeen(state.seenHashes, scopedContentHash, MAX_SEEN_HASHES);
       state.wakeFailures = 0;
+      state.nextRetryAt = null;
       const result = this._flushWithReports(captainId, state, reports);
       if (result.action === "wake" && result.batch !== undefined) {
         this.invokeWake(captainId, state, result.batch, reports, () =>
@@ -962,6 +1014,7 @@ export class CaptainReactor {
 
     if (state.pending === undefined) {
       state.wakeFailures = 0;
+      state.nextRetryAt = null;
       state.pending = {
         reports: [report],
         firstAt: nowMs,
@@ -975,6 +1028,7 @@ export class CaptainReactor {
       this.scheduleHardCapFlush(captainId, state);
     } else {
       state.wakeFailures = 0;
+      state.nextRetryAt = null;
       state.pending.reports.push(report);
       if (state.pending.reports.length > MAX_PENDING_REPORTS) {
         state.pending.reports.splice(
@@ -1168,6 +1222,7 @@ export class CaptainReactor {
     state.autonomousStreak += 1;
     state.hops += 1;
     state.wakeFailures = 0;
+    state.nextRetryAt = null;
     this.persistState();
     this.invokeWake(captainId, state, batch, batch.reports, () =>
       this.rollbackProgress(state),
@@ -1187,6 +1242,7 @@ export class CaptainReactor {
     state.lastReportContentHash = null;
     state.lastWorkersStateHash = null;
     state.wakeFailures = 0;
+    state.nextRetryAt = null;
     this.persistState();
   }
 
@@ -1194,7 +1250,96 @@ export class CaptainReactor {
     const state = this.states.get(captainId);
     if (state === undefined || state.pending === undefined) return;
     if (this.onWake === undefined || state.hops >= this.maxHops) return;
+    if (state.inFlight.length > 0) return;
+    if (
+      state.nextRetryAt !== null &&
+      state.wakeFailures > 0 &&
+      this.now() < state.nextRetryAt
+    ) {
+      return;
+    }
+    state.nextRetryAt = null;
     this.flushScheduled(captainId);
+  }
+
+  rearmPendingWakes(): number {
+    if (this.onWake === undefined) return 0;
+    const nowMs = this.now();
+    let count = 0;
+    for (const [captainId, state] of this.states) {
+      const pending = state.pending;
+      if (
+        pending === undefined ||
+        pending.reports.length === 0 ||
+        state.inFlight.length > 0 ||
+        state.hops >= this.maxHops ||
+        state.wakeFailures > MAX_WAKE_RETRIES
+      ) {
+        continue;
+      }
+      if (state.nextRetryAt !== null && state.nextRetryAt > nowMs) {
+        this.clearPendingTimers(pending);
+        this.scheduleQuietFlush(captainId, state, state.nextRetryAt - nowMs);
+        count += 1;
+        continue;
+      }
+      if (
+        nowMs >= pending.firstAt + this.hardCapMs ||
+        nowMs >= pending.lastAt + this.quietWindowMs ||
+        state.nextRetryAt !== null
+      ) {
+        state.nextRetryAt = null;
+        this.flushScheduled(captainId);
+        count += 1;
+        continue;
+      }
+      this.scheduleQuietFlush(
+        captainId,
+        state,
+        pending.lastAt + this.quietWindowMs - nowMs,
+      );
+      this.scheduleHardCapFlush(
+        captainId,
+        state,
+        pending.firstAt + this.hardCapMs - nowMs,
+      );
+      count += 1;
+    }
+    return count;
+  }
+
+  sweepPendingWakes(nowOverride?: number): number {
+    if (this.onWake === undefined) return 0;
+    const nowMs =
+      nowOverride !== undefined && Number.isFinite(nowOverride) ? nowOverride : this.now();
+    let count = 0;
+    for (const [captainId, state] of this.states) {
+      const pending = state.pending;
+      if (
+        pending === undefined ||
+        pending.reports.length === 0 ||
+        state.inFlight.length > 0 ||
+        state.hops >= this.maxHops ||
+        state.wakeFailures > MAX_WAKE_RETRIES
+      ) {
+        continue;
+      }
+      if (state.nextRetryAt !== null) {
+        if (nowMs < state.nextRetryAt) continue;
+        state.nextRetryAt = null;
+        this.flushScheduled(captainId);
+        count += 1;
+        continue;
+      }
+      if (
+        nowMs >= pending.lastAt + this.quietWindowMs ||
+        nowMs >= pending.firstAt + this.hardCapMs
+      ) {
+        this.flushScheduled(captainId);
+        count += 1;
+      }
+    }
+    return count;
   }
 
   claimAttentionNudge(
@@ -1253,6 +1398,7 @@ export class CaptainReactor {
       state.lastReportContentHash = null;
       state.lastWorkersStateHash = null;
       state.wakeFailures = 0;
+      state.nextRetryAt = null;
     }
     const pending = state.pending;
     if (deliveredKeys === undefined) {
@@ -1286,6 +1432,7 @@ export class CaptainReactor {
     state.lastReportContentHash = null;
     state.lastWorkersStateHash = null;
     state.wakeFailures = 0;
+    state.nextRetryAt = null;
     const pending = state.pending;
     if (pending === undefined) {
       this.persistState();
