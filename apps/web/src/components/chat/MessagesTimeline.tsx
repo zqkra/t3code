@@ -63,6 +63,7 @@ const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 import { resolveChatListAnchoredEndSpace } from "@t3tools/shared/chatList";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import {
+  Fragment,
   memo,
   use,
   useContext,
@@ -173,10 +174,7 @@ import { V2EventTimelineRow } from "./TimelineV2EventRow";
 // captains:hook:timeline-filter-import
 import { captainStatusLabel } from "../../captains/captainStatusLabel";
 import { isHiddenCaptainUserMessage } from "../../captains/CaptainQueuedMessages";
-import {
-  isSilentCaptainReply,
-  isStreamingSilentCaptainReply,
-} from "../../captains/captainSendHook";
+import { shouldHideCaptainReply } from "../../captains/captainSendHook";
 import {
   lastUserMessageRowIndex,
   resolveTimelineOpeningTarget,
@@ -856,9 +854,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const hiddenAssistantMessageIds = new Set<string>();
     type Status = Extract<MessagesTimelineRow, { kind: "working" }>;
     let status: Status | undefined;
+    const liveDetails = new Set<string>();
+    const humanRuns = new Set<string>();
+    let followsHuman = false;
+    for (const row of rawRows) {
+      if (row.kind === "work-live" && row.active) liveDetails.add(row.groupId + ":details");
+    }
     for (const row of rawRows) {
       switch (row.kind) {
         case "work-live":
+          if (row.active) visible.push(row);
+          break;
         case "thinking":
         case "work-toggle":
         case "turn-fold":
@@ -871,27 +877,24 @@ const ConversationTimeline = memo(function ConversationTimeline({
           break;
         }
         case "assistant-meta": {
-          if (
-            hiddenAssistantMessageIds.has(row.message.id) ||
-            (row.message.streaming
-              ? isStreamingSilentCaptainReply(row.message.text)
-              : isSilentCaptainReply(row.message.text))
-          ) {
-            break;
-          }
+          if (hiddenAssistantMessageIds.has(row.message.id)) break;
           visible.push(row);
           break;
         }
         case "message": {
           const { role, createdBy, creationSource, text } = row.message;
-          if (role === "user" && isHiddenCaptainUserMessage(row.message)) {
-            break;
+          if (role === "user") {
+            followsHuman = !isHiddenCaptainUserMessage(row.message);
+            if (!followsHuman) break;
+            if (row.message.runId) humanRuns.add(row.message.runId);
           }
           if (
             role === "assistant" &&
-            (row.message.streaming
-              ? isStreamingSilentCaptainReply(text)
-              : isSilentCaptainReply(text))
+            shouldHideCaptainReply(
+              text,
+              !!row.message.streaming,
+              followsHuman || (!!row.message.runId && humanRuns.has(row.message.runId)),
+            )
           ) {
             hiddenAssistantMessageIds.add(row.message.id);
             break;
@@ -911,6 +914,10 @@ const ConversationTimeline = memo(function ConversationTimeline({
           break;
         }
         case "work": {
+          if (row.isExpandedToolGroup && liveDetails.has(row.id)) {
+            visible.push(row);
+            break;
+          }
           const groupedEntries = row.groupedEntries.filter((entry) => {
             const item = entry.projectedItem?.item;
             if (
@@ -939,7 +946,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
           visible.push(row);
       }
     }
-    if (status) {
+    if (status && !liveDetails.size) {
       const { waitingLabel } = captainStatusLabel(rawRows, m);
       visible.push({ ...status, waitingLabel });
     }
@@ -947,9 +954,19 @@ const ConversationTimeline = memo(function ConversationTimeline({
   }, [captainChat, rawRows, pendingApprovalRequestIds, m]);
   // Keep the native row in the measured footer after the last queued bubble.
   const tail = captainQueueInFooter ? transcriptRows.at(-1) : null;
-  const queuedStatus = tail?.kind === "working" ? tail : null;
+  const beforeTail = transcriptRows.at(-2);
+  const footerCount =
+    tail?.kind === "working" || (tail?.kind === "work-live" && tail.active)
+      ? 1
+      : tail?.kind === "work" &&
+          tail.isExpandedToolGroup &&
+          beforeTail?.kind === "work-live" &&
+          beforeTail.active &&
+          tail.id === beforeTail.groupId + ":details"
+        ? 2
+        : 0;
   const rows = useStableRows(
-    queuedStatus ? transcriptRows.slice(0, -1) : transcriptRows,
+    footerCount ? transcriptRows.slice(0, -footerCount) : transcriptRows,
     listIdentityKey,
   );
   // A long turn can page its user message out; that thread opens at the end like any other.
@@ -2024,7 +2041,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
       </div>
       {gapControls(null)}
       {footer}
-      {queuedStatus ? renderItem({ item: queuedStatus }) : null}
+      {footerCount
+        ? transcriptRows
+            .slice(-footerCount)
+            .map((item) => <Fragment key={item.id}>{renderItem({ item })}</Fragment>)
+        : null}
       {unmatchedPendingApprovals.length > 0 ? (
         <TimelineRowCtx value={sharedState}>
           <div className="messages-timeline-row-frame">
@@ -2475,7 +2496,7 @@ function ContextCompactionTimelineRow({
       )}
       {row.failure ? (
         <span className="opacity-80">
-          {" · "}
+          {" "}
           <span className="select-text!">{row.failure}</span>
         </span>
       ) : null}

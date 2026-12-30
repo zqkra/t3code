@@ -402,6 +402,7 @@ import { ChatHeader } from "./chat/ChatHeader";
 // captains:hook:chatview-import
 import { CaptainQueuedMessages } from "../captains/CaptainQueuedMessages";
 import { CaptainEmptyHero } from "../captains/CaptainEmptyHero";
+import { getCoordinatorWork } from "../captains/captainStatusLabel";
 import { CaptainRunningDock } from "../captains/CaptainRunningDock";
 import {
   captainSupportsNonDestructiveSteering,
@@ -1881,10 +1882,13 @@ export default function ChatView(props: ChatViewProps) {
     selectPendingBackgroundTasks,
   );
   const pendingBackgroundTasks = shellBackgroundTasks ?? projectedBackgroundTasks;
-  // The background work line shows each task's own item, so it follows the items while it shows.
+  // Follow tool starts and finishes only while a dock can show them.
   const backgroundWorkTurnItems =
-    useQuietThreadProjection(pendingBackgroundTasks.length > 0 ? routeThreadDetailRef : null)
-      ?.projection.turnItems ?? EMPTY_TURN_ITEMS;
+    useQuietThreadProjection(
+      pendingBackgroundTasks.length > 0 || (activeCaptain !== null && isWorking)
+        ? routeThreadDetailRef
+        : null,
+    )?.projection.turnItems ?? EMPTY_TURN_ITEMS;
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
     runlessWorkStartedAt;
@@ -3035,7 +3039,7 @@ export default function ChatView(props: ChatViewProps) {
     if (origin === null) return null;
     if (origin.kind === "workflow") {
       const { environmentId: env, runId: run, workflow, step } = origin.run;
-      const title = `${workflow} · ${step}`;
+      const title = `${workflow}, ${step}`;
       return {
         kind: origin.kind,
         title,
@@ -3979,7 +3983,14 @@ export default function ChatView(props: ChatViewProps) {
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   // The Captain dock owns worker status. Keep questions, approvals and goals in the footer.
-  const visibleWorkNow = activeCaptain === null ? workNow : null;
+  const visibleWorkNow =
+    activeCaptain === null || workNow?.id.startsWith("run-stop:") ? workNow : null;
+  const coordinatorRunId = activeCaptain && runIsLive ? activeActivityRun?.runId : undefined;
+  const coordinatorWork = getCoordinatorWork(
+    backgroundWorkTurnItems,
+    coordinatorRunId,
+    pendingBackgroundTasks,
+  );
   const hasThreadNow = attentionNow !== null || visibleWorkNow !== null || goalNow !== null;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
@@ -4008,7 +4019,7 @@ export default function ChatView(props: ChatViewProps) {
           )}`,
     ]
       .filter((part) => part !== null)
-      .join(" · ") || null;
+      .join(", ") || null;
   // The end of the timeline holds the thread's present and next turns: what it is doing now,
   // its lifecycle status, guest messages awaiting you, then your queued messages.
   const timelineFooter =
@@ -4567,9 +4578,11 @@ export default function ChatView(props: ChatViewProps) {
                       <CaptainRunningDock
                         threadRef={routeThreadRef}
                         captain={activeCaptain}
-                        tasks={pendingBackgroundTasks.filter(
-                          (task) => task.kind !== "subagent" && task.needsUserAction !== true,
-                        )}
+                        tasks={pendingBackgroundTasks}
+                        coordinatorWork={coordinatorWork}
+                        onStopCoordinator={
+                          activeThread && canOperateThread && runIsLive ? onInterruptStable : null
+                        }
                         turnItems={backgroundWorkTurnItems}
                         onStopBackgroundWork={
                           activeThread && canOperateThread && !runIsLive ? onInterruptStable : null

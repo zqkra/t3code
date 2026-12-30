@@ -33,7 +33,11 @@ import {
 } from "./captainStore";
 import type { CaptainInternalThreadRow, CaptainProfile } from "./captainTypes";
 
+import type { getCoordinatorWork } from "./captainStatusLabel";
+
 interface BackgroundWork {
+  readonly coordinatorWork: ReturnType<typeof getCoordinatorWork>;
+  readonly onStopCoordinator: (() => Promise<void>) | null;
   readonly tasks: readonly OrchestrationV2PendingBackgroundTask[];
   readonly turnItems: ThreadStructure["turnItems"];
   readonly onStopBackgroundWork: (() => Promise<void>) | null;
@@ -58,15 +62,23 @@ export function CaptainRunningDock({ threadRef, captain, ...background }: DockPr
 
 function Dock({ threadRef, captain, ...background }: DockProps & { captain: CaptainProfile }) {
   const crew = useCaptainCrewLifecycle(captain, threadRef);
-  if (
-    !background.tasks.length &&
-    !crew.activeWorkers.length &&
-    !crew.liveBlockers.length &&
-    !crew.activeWaveFailures.length
-  )
-    return null;
-
+  const { coordinatorWork, onStopCoordinator } = background;
+  const tasks = background.tasks.filter(
+    (task) =>
+      task.needsUserAction ||
+      task.kind !== "subagent" ||
+      !task.childThreadId ||
+      ![...crew.activeWorkers, ...crew.liveBlockers].some(
+        (row) => row.threadId === task.childThreadId,
+      ),
+  );
+  const hasActivity =
+    tasks.length ||
+    crew.activeWorkers.length ||
+    crew.liveBlockers.length ||
+    crew.activeWaveFailures.length;
   const notes = captain.localNotes.trim();
+  if (!notes && !coordinatorWork && !hasActivity) return null;
   return (
     <div data-captains="" className="t3-captains-stack">
       {notes ? (
@@ -82,7 +94,65 @@ function Dock({ threadRef, captain, ...background }: DockProps & { captain: Capt
           </button>
         </div>
       ) : null}
-      <Activity {...background} captainId={captain.id} threadRef={threadRef} crew={crew} />
+      {coordinatorWork && threadRef ? (
+        <Collapsible key={coordinatorWork.itemId} className="t3-captains-dock">
+          <div className="t3-captains-summary">
+            <CollapsibleTrigger
+              className="t3-captains-disclosure t3-captains-row"
+              title={coordinatorWork.label}
+            >
+              <CaptainIndicator status="working" />
+              <span className="t3-captains-title">{coordinatorWork.label}</span>
+              {coordinatorWork.startedAt ? (
+                <AgentElapsed
+                  environmentId={threadRef.environmentId}
+                  agent={{
+                    status: "running",
+                    startedAt: coordinatorWork.startedAt,
+                    completedAt: null,
+                  }}
+                />
+              ) : null}
+              <WorkspaceGlyph mark="next" />
+            </CollapsibleTrigger>
+            {onStopCoordinator ? (
+              <div className="t3-captains-actions">
+                <button
+                  type="button"
+                  title="Stop Captain"
+                  aria-label="Stop Captain"
+                  onClick={() => void onStopCoordinator()}
+                >
+                  <WorkspaceGlyph mark="stop" />
+                </button>
+              </div>
+            ) : null}
+          </div>
+          <CollapsiblePanel>
+            {coordinatorWork.command !== undefined ? (
+              <CommandDetails
+                environmentId={threadRef.environmentId}
+                threadId={coordinatorWork.sourceThreadId ?? threadRef.threadId}
+                itemId={coordinatorWork.itemId}
+                command={coordinatorWork.command}
+              />
+            ) : (
+              <div className="px-6 py-1 select-text wrap-anywhere">
+                {coordinatorWork.toolName || coordinatorWork.label}
+              </div>
+            )}
+          </CollapsiblePanel>
+        </Collapsible>
+      ) : null}
+      {hasActivity ? (
+        <Activity
+          {...background}
+          tasks={tasks}
+          captainId={captain.id}
+          threadRef={threadRef}
+          crew={crew}
+        />
+      ) : null}
     </div>
   );
 }
@@ -116,10 +186,10 @@ function Activity({
     const label = task.description?.trim() || command || task.kind.replaceAll("_", " ");
     const line = (
       <>
-        <CaptainIndicator status="working" />
+        <CaptainIndicator status={task.needsUserAction ? "action" : "working"} />
         <span className="t3-captains-title">{label}</span>
         <span className="t3-captains-meta">
-          <span>Background</span>
+          <span>{task.needsUserAction ? "Needs your action" : "Background"}</span>
         </span>
         {threadRef && item?.startedAt ? (
           <AgentElapsed
@@ -136,6 +206,7 @@ function Activity({
     );
     return { task, item, command, label, line };
   });
+  const actionCount = tasks.filter((task) => task.needsUserAction).length;
   const issueCount = activeWaveFailures.length;
   const direct = expanded
     ? null
@@ -146,6 +217,7 @@ function Activity({
   const issues = issueCount === 1 ? "1 worker issue" : `${issueCount} worker issues`;
   const summary = [
     liveBlockers.length && `${liveBlockers.length} awaiting your response`,
+    actionCount && `${actionCount} need action`,
     runningCount && `${runningCount} running`,
     issueCount && issues,
   ]
@@ -181,7 +253,7 @@ function Activity({
             ) : directCommand ? (
               directCommand.line
             ) : !direct && runningCount > 0 ? (
-              <CaptainIndicator status="working" />
+              <CaptainIndicator status={actionCount ? "action" : "working"} />
             ) : null}
             {showCount ? `${runningCount} running` : null}
             {issueCount > 0 && !liveBlockers.length ? (

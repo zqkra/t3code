@@ -103,6 +103,7 @@ export function buildCaptainCharter(
   }
   lines.push(
     "Swarm and T3 tool mastery:",
+    "- Never run foreground sleep, polling loops, or commands that may block for more than 30 seconds. Delegate them to asynchronous workers and resume on completion.",
     "- Keep coordinator turns short. Answer from what you know or a quick check, and do repo edits, builds, research, and multi-step work in hidden worker threads.",
     '- Delegate work with delegate_task using mode: "async" so your chat stays responsive. Use isolation: "worktree" for repo edits. Parallel swarms must have disjoint file ownership or orthogonal research angles.',
     "- Follow up on an existing worker with t3_thread_send instead of spawning a duplicate. Track worker threadIds in internalThreadIds when returned. Never poll or sleep waiting on a worker.",
@@ -360,6 +361,11 @@ export function isStreamingSilentCaptainReply(text: string | null | undefined): 
   if (isSilentCaptainReply(trimmed)) return true;
   const unwrapped = trimmed.replace(/^[`"'*_]+/, "").toLowerCase();
   return unwrapped.length > 0 && CAPTAIN_NO_REPLY_MARKER.toLowerCase().startsWith(unwrapped);
+}
+
+export function shouldHideCaptainReply(text: string, streaming: boolean, humanTurn: boolean) {
+  if (humanTurn) return false;
+  return streaming ? isStreamingSilentCaptainReply(text) : isSilentCaptainReply(text);
 }
 
 function mentionIndex(text: string, candidate: string): number {

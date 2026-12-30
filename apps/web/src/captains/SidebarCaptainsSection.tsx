@@ -16,7 +16,10 @@ import { toastManager } from "../components/ui/toast";
 import { WorkspaceGlyph } from "../components/ui/WorkspaceGlyph";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { cn, isMacPlatform } from "../lib/utils";
-import { useQuietThreadShells } from "../state/entities";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { selectPendingBackgroundTasks } from "../components/chat/threadSelections";
+import { getCoordinatorWork } from "./captainStatusLabel";
+import { useQuietThreadShells, useThreadStructureValue } from "../state/entities";
 import { CaptainStudioDialog, useOpenCaptain } from "./CaptainStudioDialog";
 import {
   buildCaptainInternalThreadRows,
@@ -35,6 +38,8 @@ import type { CaptainProfile } from "./captainTypes";
 import { CompanionAvatar, type CompanionAvatarStatus } from "./companionAvatars";
 
 type QuietThreadShell = ReturnType<typeof useQuietThreadShells>[number];
+
+const selectSubagents = (structure: ThreadStructure | null) => structure?.subagents;
 
 function shellKey(environmentId: string, id: string) {
   return environmentId ? environmentId + ":" + id : id;
@@ -173,6 +178,31 @@ export function SidebarCaptainsSection() {
     [captains],
   );
 
+  const activeRef =
+    route &&
+    route.kind !== "draft" &&
+    captains.some(
+      (captain) =>
+        captain.coordinatorThreadId === route.threadRef.threadId &&
+        (!captain.environmentId || captain.environmentId === route.threadRef.environmentId),
+    )
+      ? route.threadRef
+      : null;
+  const subagents = useThreadStructureValue(activeRef, selectSubagents);
+  const activeKey = activeRef ? shellKey(activeRef.environmentId, activeRef.threadId) : null;
+  const current = activeKey ? index.byId.get(activeKey) : undefined;
+  const runId = isWorking(current)
+    ? (current?.runtime?.activeRunId ?? current?.latestRun?.runId)
+    : undefined;
+  const selectAction = useMemo(
+    () => (structure: ThreadStructure | null) =>
+      structure && runId
+        ? getCoordinatorWork(structure.turnItems, runId, selectPendingBackgroundTasks(structure))
+            ?.label
+        : undefined,
+    [runId],
+  );
+  const action = useThreadStructureValue(activeRef, selectAction);
   const crews = useMemo(
     () =>
       captains.map((captain) => {
@@ -181,7 +211,12 @@ export function SidebarCaptainsSection() {
         );
         const crew = crewFor(captain, index);
         const { liveBlockers, activeWorkers } = classifyCaptainCrewRows(
-          buildCaptainInternalThreadRows(captain, crew),
+          buildCaptainInternalThreadRows(captain, crew, {
+            subagents:
+              coordinator && shellKey(coordinator.environmentId, coordinator.id) === activeKey
+                ? subagents
+                : undefined,
+          }),
           coordinator,
         );
         return {
@@ -192,7 +227,7 @@ export function SidebarCaptainsSection() {
           activeCount: activeWorkers.length,
         };
       }),
-    [captains, index],
+    [captains, index, activeKey, subagents],
   );
   const visits = useUiStateStore((state) => state.threadLastVisitedAtById);
   const statuses = useMemo(() => {
@@ -232,13 +267,14 @@ export function SidebarCaptainsSection() {
               : visit;
           return hasUnseenCompletion({ ...shell, lastVisitedAt });
         });
-      const working = activeCount > 0 || isWorking(coordinator);
+      const running = Math.max(activeCount, coordinator?.runningSubagentCount ?? 0);
+      const working = running > 0 || isWorking(coordinator);
       result.set(captain.id, {
         unread,
-        concurrentWork: !!attention && activeCount > 0,
+        concurrentWork: !!attention && running > 0,
         indicator: attention || (working ? "working" : null),
         status: attention ? "attention" : working ? "working" : "idle",
-        running: Math.max(activeCount, coordinator?.runningSubagentCount ?? 0),
+        running,
         updatedAt:
           coordinator?.latestUserMessageAt || coordinator?.latestRun
             ? resolveThreadActivityTimestamp(coordinator)
@@ -355,12 +391,24 @@ export function SidebarCaptainsSection() {
                 </span>
                 {indicator || unread ? (
                   <span className="t3-captains-activity ms-auto shrink-0">
+                    {running > 0 ? (
+                      <span
+                        aria-hidden="true"
+                        className="text-xs tabular-nums text-sidebar-muted-foreground"
+                      >
+                        {running}
+                      </span>
+                    ) : null}
                     {concurrentWork && <CaptainIndicator status="working" />}
                     {indicator ? (
                       <CaptainIndicator
                         status={indicator}
                         label={
-                          indicator === "working" && running ? running + " running" : undefined
+                          indicator === "working"
+                            ? [active && action, running && running + " running"]
+                                .filter(Boolean)
+                                .join(", ")
+                            : undefined
                         }
                       />
                     ) : (

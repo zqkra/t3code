@@ -34,6 +34,16 @@ describe("Captain status", () => {
       });
     }
   });
+  it.each([
+    ["python3 script.py --token private", "Running python3"],
+    ["docker push registry/private", "Running docker push"],
+    ["/usr/local/bin/instabox --secret value", "Running instabox"],
+    ["bash -lc 'python3 script.py'", "Running python3"],
+  ])("previews only the program or known action for %s", (command, expected) => {
+    expect(
+      captainStatusLabel([live("Shell", { itemType: "command_execution", command })]).waitingLabel,
+    ).toBe(expected);
+  });
   it("ignores inactive tools and does not claim completed work is running", () => {
     const inactive = { ...shell, active: false };
     expect(captainStatusLabel([thinking, inactive, status]).phase).toBe("thinking");

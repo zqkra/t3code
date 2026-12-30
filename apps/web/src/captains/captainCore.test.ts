@@ -37,6 +37,8 @@ import {
   normalizeCaptainReportDecision,
 } from "./captainProactive";
 import {
+  buildCaptainCharter,
+  shouldHideCaptainReply,
   formatCaptainStatusSnapshot,
   formatCaptainWorkerReportMessage,
   isHiddenCaptainInternalMessage,
@@ -1726,6 +1728,23 @@ describe("captainSendHook prompt preparation", () => {
     expect(captain.localNotes).toContain("Picker review");
     expect(captain.localNotes).not.toContain("Build check");
     expect(formatCaptainStatusSnapshot(captain, rows, "missing")).toContain("No workers match");
+  });
+
+  it("only suppresses silent responses and their streaming prefixes outside human turns", () => {
+    for (const [text, streaming] of [
+      ["[no_reply_needed]", false],
+      ["[no_reply_", true],
+    ] as const) {
+      expect(shouldHideCaptainReply(text, streaming, true)).toBe(false);
+      expect(shouldHideCaptainReply(text, streaming, false)).toBe(true);
+    }
+    expect(shouldHideCaptainReply("Done", false, false)).toBe(false);
+  });
+
+  it("keeps long foreground waits out of the fallback charter workflow", () => {
+    expect(buildCaptainCharter(makeProfile())).toContain(
+      "Never run foreground sleep, polling loops, or commands that may block for more than 30 seconds",
+    );
   });
 
   it("detects hidden internal messages, silent replies and mentioned threads", () => {

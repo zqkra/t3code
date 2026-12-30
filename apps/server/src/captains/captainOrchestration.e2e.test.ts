@@ -31,10 +31,7 @@ import {
   getCaptainRegistry,
   resetCaptainRegistryCache,
 } from "./captainService.ts";
-import {
-  MAX_AUTONOMOUS_HOPS,
-  type CaptainReportBatch,
-} from "./captainTypes.ts";
+import { MAX_AUTONOMOUS_HOPS, type CaptainReportBatch } from "./captainTypes.ts";
 
 const tempDirs: Array<string> = [];
 const originalBotsRoot = process.env.T3_CAPTAINS_BOTS_DIR;
@@ -80,7 +77,9 @@ function createManualClock(startMs = 1_000_000): ManualClock {
     const target = current + ms;
     let fired = 0;
     for (;;) {
-      let nextEntry: readonly [number, { readonly at: number; readonly fn: () => void }] | undefined;
+      let nextEntry:
+        | readonly [number, { readonly at: number; readonly fn: () => void }]
+        | undefined;
       for (const entry of timers) {
         if (entry[1].at > target) continue;
         if (
@@ -1050,9 +1049,9 @@ describe("captain orchestration reactor end to end", () => {
         coordinatorThreadId: "coord-2",
         draftId: "draft-2",
       });
-      await expect(
-        registry.update(second.id, { coordinatorThreadId: "coord-1" }),
-      ).rejects.toThrow(CaptainValidationError);
+      await expect(registry.update(second.id, { coordinatorThreadId: "coord-1" })).rejects.toThrow(
+        CaptainValidationError,
+      );
       await expect(registry.update(second.id, { draftId: "draft-1" })).rejects.toThrow(
         CaptainValidationError,
       );
@@ -1364,11 +1363,7 @@ describe("captain orchestration reactor end to end", () => {
     const projectionStub = {
       findThread: () => Effect.succeed(null),
       getThreadRecords: (threadId: ThreadId, fields: ReadonlyArray<string>) => {
-        if (
-          queuedRun &&
-          threadId === ThreadId.make("coord-deferred") &&
-          fields.includes("runs")
-        ) {
+        if (queuedRun && threadId === ThreadId.make("coord-deferred") && fields.includes("runs")) {
           return Effect.succeed({ runs: [{ status: "queued" }] });
         }
         return Effect.succeed({});
@@ -1505,11 +1500,10 @@ describe("captain orchestration reactor end to end", () => {
               "utf8",
             );
             yield* reactor.handle(interruptedEvent);
-            const log = NodeChildProcess.execFileSync(
-              "git",
-              ["log", "-1", "--format=%s"],
-              { cwd: captain.folderPath, encoding: "utf8" },
-            ).trim();
+            const log = NodeChildProcess.execFileSync("git", ["log", "-1", "--format=%s"], {
+              cwd: captain.folderPath,
+              encoding: "utf8",
+            }).trim();
             expect(log.startsWith("Turn update:")).toBe(true);
             const status = NodeChildProcess.execFileSync(
               "git",
@@ -1750,10 +1744,7 @@ describe("captain orchestration reactor end to end", () => {
               }
             : null,
         ),
-      getThreadRecords: (
-        threadId: ThreadId,
-        fields: ReadonlyArray<string>,
-      ) => {
+      getThreadRecords: (threadId: ThreadId, fields: ReadonlyArray<string>) => {
         if (threadId === ThreadId.make("coord-old")) archivedReads += 1;
         if (
           fields.includes("runs") &&
@@ -1863,6 +1854,348 @@ describe("captain orchestration reactor end to end", () => {
     }
   });
 
+  it("interrupts a running coordinator foreground polling loop once past the threshold", async () => {
+    const baseDir = makeTempDir("captains-e2e-polling-watchdog-");
+    const botsRoot = NodePath.join(baseDir, "bots");
+    const stateDir = NodePath.join(baseDir, "userdata");
+    process.env.T3_CAPTAINS_BOTS_DIR = botsRoot;
+    const clock = createManualClock(7_100_000);
+    resetCaptainRegistryCache(stateDir);
+    const registry = getCaptainRegistry(stateDir, {
+      now: clock.now,
+      schedule: clock.schedule,
+    });
+    const coordinatorThreadId = "coord-poll";
+    const startedAt = new Date(clock.now() - 500).toISOString();
+    const dispatches: Array<Record<string, unknown>> = [];
+    const projectionStub = {
+      findThread: () => Effect.succeed(null),
+      getThreadRecords: (threadId: ThreadId, fields: ReadonlyArray<string>) => {
+        if (threadId !== ThreadId.make(coordinatorThreadId)) return Effect.succeed({});
+        if (fields.includes("runs")) {
+          return Effect.succeed({
+            runs: [
+              {
+                id: RunId.make("run-poll"),
+                ordinal: 1,
+                status: "running",
+                requestedAt: startedAt,
+                startedAt,
+                updatedAt: startedAt,
+              },
+            ],
+          });
+        }
+        if (fields.includes("turnItems")) {
+          return Effect.succeed({
+            turnItems: [
+              {
+                id: "item-poll-command",
+                type: "command_execution",
+                threadId: coordinatorThreadId,
+                runId: RunId.make("run-poll"),
+                status: "running",
+                input: "sleep 120",
+                startedAt,
+                updatedAt: startedAt,
+              },
+            ],
+          });
+        }
+        return Effect.succeed({});
+      },
+    } as unknown as ProjectionStore.ProjectionStoreV2Shape;
+    const engineStub = {
+      dispatch: (command: Record<string, unknown>) => {
+        dispatches.push(command);
+        return Effect.succeed({ sequence: 1, storedEvents: [] });
+      },
+      streamReactorEvents: () => Stream.empty,
+    } as unknown as Orchestrator.OrchestratorV2Shape;
+    const configLayer = ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    const reactorLayer = CaptainOrchestrationReactor.layerWithOptions({
+      coordinatorPollingInterruptMs: 1_000,
+      now: clock.now,
+    }).pipe(
+      Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, engineStub)),
+      Layer.provide(Layer.succeed(ProjectionStore.ProjectionStoreV2, projectionStub)),
+      Layer.provide(configLayer),
+    );
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const context = yield* Layer.build(reactorLayer);
+            const reactor = Context.get(
+              context,
+              CaptainOrchestrationReactor.CaptainOrchestrationReactor,
+            );
+            yield* Effect.promise(() =>
+              registry.create({
+                id: "ada",
+                name: "Ada",
+                coordinatorThreadId,
+              }),
+            );
+            expect(CaptainOrchestrationReactor.COORDINATOR_POLLING_INTERRUPT_MS).toBe(90_000);
+
+            yield* reactor.sweepStalls();
+            expect(dispatches).toHaveLength(0);
+
+            clock.advance(600);
+            yield* reactor.sweepStalls();
+            expect(dispatches).toHaveLength(1);
+            expect(dispatches[0]).toMatchObject({
+              type: "run.interrupt",
+              threadId: ThreadId.make(coordinatorThreadId),
+              runId: RunId.make("run-poll"),
+              reason: CaptainOrchestrationReactor.COORDINATOR_POLLING_INTERRUPT_REASON,
+            });
+
+            clock.advance(5_000);
+            yield* reactor.sweepStalls();
+            expect(dispatches).toHaveLength(1);
+          }),
+        ),
+      );
+    } finally {
+      registry.reactor.dispose();
+    }
+  });
+
+  it("does not interrupt normal coordinator foreground commands", async () => {
+    const baseDir = makeTempDir("captains-e2e-polling-watchdog-normal-");
+    const botsRoot = NodePath.join(baseDir, "bots");
+    const stateDir = NodePath.join(baseDir, "userdata");
+    process.env.T3_CAPTAINS_BOTS_DIR = botsRoot;
+    const clock = createManualClock(7_200_000);
+    resetCaptainRegistryCache(stateDir);
+    const registry = getCaptainRegistry(stateDir, {
+      now: clock.now,
+      schedule: clock.schedule,
+    });
+    const coordinatorThreadId = "coord-normal";
+    const startedAt = new Date(clock.now() - 200_000).toISOString();
+    let commandInput = "git status";
+    const dispatches: Array<Record<string, unknown>> = [];
+    const projectionStub = {
+      findThread: () => Effect.succeed(null),
+      getThreadRecords: (threadId: ThreadId, fields: ReadonlyArray<string>) => {
+        if (threadId !== ThreadId.make(coordinatorThreadId)) return Effect.succeed({});
+        if (fields.includes("runs")) {
+          return Effect.succeed({
+            runs: [
+              {
+                id: RunId.make("run-normal"),
+                ordinal: 1,
+                status: "running",
+                requestedAt: startedAt,
+                startedAt,
+                updatedAt: startedAt,
+              },
+            ],
+          });
+        }
+        if (fields.includes("turnItems")) {
+          return Effect.succeed({
+            turnItems: [
+              {
+                id: "item-normal-command",
+                type: "command_execution",
+                threadId: coordinatorThreadId,
+                runId: RunId.make("run-normal"),
+                status: "running",
+                input: commandInput,
+                startedAt,
+                updatedAt: startedAt,
+              },
+            ],
+          });
+        }
+        return Effect.succeed({});
+      },
+    } as unknown as ProjectionStore.ProjectionStoreV2Shape;
+    const engineStub = {
+      dispatch: (command: Record<string, unknown>) => {
+        dispatches.push(command);
+        return Effect.succeed({ sequence: 1, storedEvents: [] });
+      },
+      streamReactorEvents: () => Stream.empty,
+    } as unknown as Orchestrator.OrchestratorV2Shape;
+    const configLayer = ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    const reactorLayer = CaptainOrchestrationReactor.layerWithOptions({
+      coordinatorPollingInterruptMs: 1_000,
+      now: clock.now,
+    }).pipe(
+      Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, engineStub)),
+      Layer.provide(Layer.succeed(ProjectionStore.ProjectionStoreV2, projectionStub)),
+      Layer.provide(configLayer),
+    );
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const context = yield* Layer.build(reactorLayer);
+            const reactor = Context.get(
+              context,
+              CaptainOrchestrationReactor.CaptainOrchestrationReactor,
+            );
+            yield* Effect.promise(() =>
+              registry.create({
+                id: "ada",
+                name: "Ada",
+                coordinatorThreadId,
+              }),
+            );
+            for (const input of [
+              "git status",
+              "pnpm test",
+              "curl -sS https://api.example.com/status",
+              "ls -la",
+            ]) {
+              commandInput = input;
+              yield* reactor.sweepStalls();
+            }
+            expect(dispatches).toHaveLength(0);
+          }),
+        ),
+      );
+    } finally {
+      registry.reactor.dispose();
+    }
+  });
+
+  it("evaluates worker stalls even when a coordinator run is queued", async () => {
+    const baseDir = makeTempDir("captains-e2e-stall-queued-");
+    const botsRoot = NodePath.join(baseDir, "bots");
+    const stateDir = NodePath.join(baseDir, "userdata");
+    process.env.T3_CAPTAINS_BOTS_DIR = botsRoot;
+    const clock = createManualClock(7_300_000);
+    resetCaptainRegistryCache(stateDir);
+    const registry = getCaptainRegistry(stateDir, {
+      now: clock.now,
+      schedule: clock.schedule,
+    });
+    const coordinatorThreadId = "coord-stall-queued";
+    const workerThreadId = "worker-stalled";
+    let coordinatorQueued = true;
+    const stalledAt = new Date(clock.now() - STALL_MS - 5_000).toISOString();
+    const dispatches: Array<Record<string, unknown>> = [];
+    const workerThread = {
+      lineage: {
+        parentThreadId: coordinatorThreadId,
+        relationshipToParent: null,
+        rootThreadId: coordinatorThreadId,
+      },
+      title: "Stalled worker",
+      deletedAt: null,
+      updatedAt: stalledAt,
+    };
+    const projectionStub = {
+      findThread: (threadId: ThreadId) =>
+        Effect.succeed(threadId === ThreadId.make(workerThreadId) ? workerThread : null),
+      getThreadRecords: (
+        threadId: ThreadId,
+        fields: ReadonlyArray<string>,
+        filter?: { readonly runStatuses?: ReadonlyArray<string> },
+      ) => {
+        if (threadId === ThreadId.make(coordinatorThreadId) && fields.includes("runs")) {
+          if (filter?.runStatuses?.includes("running") === true) {
+            return Effect.succeed({ runs: [] });
+          }
+          return Effect.succeed({
+            runs: coordinatorQueued ? [{ status: "queued" }] : [],
+          });
+        }
+        if (threadId === ThreadId.make(workerThreadId)) {
+          if (
+            fields.includes("runs") &&
+            fields.includes("subagents") &&
+            fields.includes("runtimeRequests")
+          ) {
+            return Effect.succeed({
+              runs: [
+                {
+                  id: RunId.make("run-worker-stalled"),
+                  ordinal: 1,
+                  status: "running",
+                  updatedAt: stalledAt,
+                  requestedAt: stalledAt,
+                },
+              ],
+              subagents: [],
+              runtimeRequests: [],
+            });
+          }
+          if (fields.includes("messages")) return Effect.succeed({ messages: [] });
+        }
+        return Effect.succeed({});
+      },
+    } as unknown as ProjectionStore.ProjectionStoreV2Shape;
+    const engineStub = {
+      dispatch: (command: Record<string, unknown>) => {
+        dispatches.push(command);
+        return Effect.succeed({ sequence: 1, storedEvents: [] });
+      },
+      streamReactorEvents: () => Stream.empty,
+    } as unknown as Orchestrator.OrchestratorV2Shape;
+    const configLayer = ServerConfig.layerTest(process.cwd(), baseDir).pipe(
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    const reactorLayer = CaptainOrchestrationReactor.layer.pipe(
+      Layer.provide(Layer.succeed(Orchestrator.OrchestratorV2, engineStub)),
+      Layer.provide(Layer.succeed(ProjectionStore.ProjectionStoreV2, projectionStub)),
+      Layer.provide(configLayer),
+    );
+    try {
+      await Effect.runPromise(
+        Effect.scoped(
+          Effect.gen(function* () {
+            const context = yield* Layer.build(reactorLayer);
+            const reactor = Context.get(
+              context,
+              CaptainOrchestrationReactor.CaptainOrchestrationReactor,
+            );
+            yield* reactor.start();
+            const captain = yield* Effect.promise(() =>
+              registry.create({
+                id: "ada",
+                name: "Ada",
+                coordinatorThreadId,
+                internalThreadIds: [workerThreadId],
+              }),
+            );
+
+            yield* reactor.sweepStalls();
+            for (let step = 0; step < 5; step += 1) {
+              yield* Effect.promise(() => Promise.resolve());
+            }
+            expect(dispatches).toHaveLength(0);
+            expect(registry.reactor.pendingCount(captain.id)).toBe(1);
+            expect(registry.reactor.pendingPayload(captain.id)).toContain(workerThreadId);
+
+            coordinatorQueued = false;
+            clock.advance(5_000);
+            for (let step = 0; step < 8; step += 1) {
+              yield* Effect.promise(() => Promise.resolve());
+            }
+            expect(dispatches).toHaveLength(1);
+            expect(dispatches[0]).toMatchObject({
+              type: "message.dispatch",
+              threadId: ThreadId.make(coordinatorThreadId),
+            });
+          }),
+        ),
+      );
+    } finally {
+      registry.reactor.dispose();
+    }
+  });
+
   it("keeps nudge retry windows bounded and uses the reactor pause defaults", () => {
     const reactor = new CaptainReactor();
     try {
@@ -1873,6 +2206,35 @@ describe("captain orchestration reactor end to end", () => {
       expect(reactor.hopCount("unused")).toBe(0);
     } finally {
       reactor.dispose();
+    }
+  });
+});
+
+describe("coordinator polling command detection", () => {
+  it("matches obvious blocking polling and sleep commands", () => {
+    const detect = CaptainOrchestrationReactor.detectCoordinatorPollingCommand;
+    for (const command of [
+      "python3 -c 'import time; time.sleep(30)'",
+      "while true; do curl -sS https://example.com/status; sleep 10; done",
+      "sleep 120",
+      "tail -f /tmp/build.log",
+      "watch -n 5 kubectl get pods",
+      "for i in 1 2 3; do sleep 5; done",
+    ]) {
+      expect(detect(command), command).not.toBeNull();
+    }
+  });
+
+  it("ignores normal short commands", () => {
+    const detect = CaptainOrchestrationReactor.detectCoordinatorPollingCommand;
+    for (const command of [
+      "git status",
+      "pnpm test",
+      "curl -sS https://api.example.com/status",
+      "ls -la",
+      "pnpm test --watch",
+    ]) {
+      expect(detect(command), command).toBeNull();
     }
   });
 });

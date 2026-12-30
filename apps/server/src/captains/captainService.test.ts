@@ -139,6 +139,24 @@ describe("bot prompts", () => {
     expect(turn1).toContain("raw user text");
     expect(turn1).not.toContain("\u2014");
   });
+
+  it("bounds the Captain charter and forbids coordinator foreground polling loops", () => {
+    const charter = buildBotAgentsMd({ name: "Ada", folderPath: "/tmp/ada" });
+    expect(charter.length).toBeLessThanOrEqual(7_000);
+    expect(charter).not.toContain("\u2014");
+    expect(charter).toContain(
+      "no `sleep`, `time.sleep`, `while`/`until` polling loops, `watch`, `tail -f`",
+    );
+    expect(charter).toContain("keep foreground commands <=30s");
+    expect(charter).toContain("over 30 seconds");
+    expect(charter).toContain(">30s");
+    expect(charter).toContain(
+      "builds, test suites, Docker pushes, remote polling, or any >30s wait/monitoring job",
+    );
+    expect(charter).toContain(
+      "ALWAYS delegate to an async `delegate_task` worker and end the coordinator turn immediately",
+    );
+  });
 });
 
 describe("bot folder", () => {
@@ -175,7 +193,9 @@ describe("bot folder", () => {
     );
     expect(NodeFs.statSync(NodePath.join(folderPath, "memory")).isDirectory()).toBe(true);
     expect(NodeFs.statSync(NodePath.join(folderPath, "docs")).isDirectory()).toBe(true);
-    expect(NodeFs.statSync(NodePath.join(folderPath, ".claude", "skills")).isDirectory()).toBe(true);
+    expect(NodeFs.statSync(NodePath.join(folderPath, ".claude", "skills")).isDirectory()).toBe(
+      true,
+    );
     expect(NodeFs.readlinkSync(NodePath.join(folderPath, ".agents", "skills"))).toBe(
       "../.claude/skills",
     );
@@ -199,7 +219,13 @@ describe("bot folder", () => {
 
     await prepareBotFolder(captain, { botsRoot });
 
-    const skillPath = NodePath.join(folderPath, ".claude", "skills", "t3-visual-explainer", "SKILL.md");
+    const skillPath = NodePath.join(
+      folderPath,
+      ".claude",
+      "skills",
+      "t3-visual-explainer",
+      "SKILL.md",
+    );
     const linkedSkillPath = NodePath.join(
       folderPath,
       ".agents",
@@ -246,8 +272,15 @@ describe("bot folder", () => {
     const captain = makeCaptain(folderPath, { name: "Ada" });
     await prepareBotFolder(captain, { botsRoot });
 
-    const skillPath = NodePath.join(folderPath, ".claude", "skills", "t3-visual-explainer", "SKILL.md");
-    const customContent = "---\nname: t3-visual-explainer\ndescription: Custom skill\n---\n\nMy edits.\n";
+    const skillPath = NodePath.join(
+      folderPath,
+      ".claude",
+      "skills",
+      "t3-visual-explainer",
+      "SKILL.md",
+    );
+    const customContent =
+      "---\nname: t3-visual-explainer\ndescription: Custom skill\n---\n\nMy edits.\n";
     NodeFs.writeFileSync(skillPath, customContent, "utf8");
 
     await prepareBotFolder(captain, { botsRoot });
@@ -266,15 +299,7 @@ describe("bot folder", () => {
     NodeChildProcess.execFileSync("git", ["add", "-A"], { cwd: folderPath });
     NodeChildProcess.execFileSync(
       "git",
-      [
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "-m",
-        "Remove skill",
-      ],
+      ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Remove skill"],
       { cwd: folderPath },
     );
     const agentsBefore = NodeFs.readFileSync(NodePath.join(folderPath, "AGENTS.md"), "utf8");
@@ -283,7 +308,10 @@ describe("bot folder", () => {
     await prepareBotFolder(captain, { botsRoot });
 
     expect(
-      NodeFs.readFileSync(NodePath.join(folderPath, T3_VISUAL_EXPLAINER_SKILL_RELATIVE_PATH), "utf8"),
+      NodeFs.readFileSync(
+        NodePath.join(folderPath, T3_VISUAL_EXPLAINER_SKILL_RELATIVE_PATH),
+        "utf8",
+      ),
     ).toBe(T3_VISUAL_EXPLAINER_SKILL_MD);
     expect(NodeFs.readFileSync(NodePath.join(folderPath, "AGENTS.md"), "utf8")).toBe(agentsBefore);
     expect(NodeFs.readFileSync(NodePath.join(folderPath, "CREW.md"), "utf8")).toBe(crewBefore);
@@ -399,11 +427,7 @@ describe("captain context snapshot", () => {
   it("reads AGENTS.md, memory frontmatter and skill frontmatter with safe caps", () => {
     const folderPath = makeTempDir("captain-context-");
     NodeFs.mkdirSync(NodePath.join(folderPath, "memory"), { recursive: true });
-    NodeFs.writeFileSync(
-      NodePath.join(folderPath, "AGENTS.md"),
-      "A".repeat(20_000),
-      "utf8",
-    );
+    NodeFs.writeFileSync(NodePath.join(folderPath, "AGENTS.md"), "A".repeat(20_000), "utf8");
     for (let index = 0; index < 45; index += 1) {
       const id = String(index).padStart(2, "0");
       NodeFs.writeFileSync(
@@ -619,9 +643,7 @@ describe("captain reactor", () => {
 
       reactor.commitUserTurnPiggyback("cap-race", []);
       expect(reactor.pendingCount("cap-race")).toBe(1);
-      expect(reactor.peekUserTurnPiggyback("cap-race")?.payload).toContain(
-        "Second pending update",
-      );
+      expect(reactor.peekUserTurnPiggyback("cap-race")?.payload).toContain("Second pending update");
     } finally {
       reactor.dispose();
     }
@@ -679,9 +701,7 @@ describe("captain reactor", () => {
         summary: "Real update after a silent ignore",
       });
       expect(accepted.action).toBe("coalescing");
-      expect(reactor.hasSeenReport("cap-seen", "worker-seen", "run-seen", "completed")).toBe(
-        true,
-      );
+      expect(reactor.hasSeenReport("cap-seen", "worker-seen", "run-seen", "completed")).toBe(true);
       expect(reactor.pendingCount("cap-seen")).toBe(1);
     } finally {
       reactor.dispose();
@@ -1151,11 +1171,7 @@ describe("stall watchdog", () => {
         );
         expect(result.action).toBe("wake");
       }
-      const parked = reactor.evaluateStalls(
-        "cap-breaker",
-        [worker],
-        now + 5 * (retryMs + 1_000),
-      );
+      const parked = reactor.evaluateStalls("cap-breaker", [worker], now + 5 * (retryMs + 1_000));
       expect(parked.action).toBe("none");
       expect(parked.userAttentionIds).toContain("worker-loop");
       expect(parked.nudgedIds).toEqual([]);
@@ -1226,9 +1242,7 @@ describe("stall watchdog", () => {
       expect(reactor.hasSeenReport("cap-bounded", "worker-1199", "run-1199", "completed")).toBe(
         true,
       );
-      expect(reactor.hasSeenReport("cap-bounded", "worker-0", "run-0", "completed")).toBe(
-        false,
-      );
+      expect(reactor.hasSeenReport("cap-bounded", "worker-0", "run-0", "completed")).toBe(false);
     } finally {
       reactor.dispose();
     }
@@ -1349,11 +1363,10 @@ describe("captain registry", () => {
 
     const renameDeadline = Date.now() + 2_000;
     while (Date.now() < renameDeadline) {
-      const latestCommit = NodeChildProcess.execFileSync(
-        "git",
-        ["log", "-1", "--format=%s"],
-        { cwd: created.folderPath, encoding: "utf8" },
-      ).trim();
+      const latestCommit = NodeChildProcess.execFileSync("git", ["log", "-1", "--format=%s"], {
+        cwd: created.folderPath,
+        encoding: "utf8",
+      }).trim();
       if (latestCommit.startsWith("Rename captain:")) break;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
