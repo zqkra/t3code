@@ -81,7 +81,7 @@ function Dock({ threadRef, captain, ...background }: DockProps & { captain: Capt
   const notes = captain.localNotes.trim();
   if (!notes && !coordinatorWork && !hasActivity) return null;
   return (
-    <div data-captains="" className="t3-captains-stack">
+    <div data-captains="" className="t3-captains-stack glass-backdrop">
       {notes ? (
         <div className="t3-captains-notes">
           <div>{notes}</div>
@@ -190,7 +190,9 @@ function Activity({
         <CaptainIndicator status={task.needsUserAction ? "action" : "working"} />
         <span className="t3-captains-title">{label}</span>
         <span className="t3-captains-meta">
-          <span>{task.needsUserAction ? "Needs your action" : "Background"}</span>
+          <span className="t3-captains-model truncate">
+            {task.needsUserAction ? "Needs your action" : "Background"}
+          </span>
         </span>
         {threadRef && item?.startedAt ? (
           <AgentElapsed
@@ -365,6 +367,8 @@ function WorkerLink({
     row.needsAttention &&
     (row.attentionLabel === "Waiting" || row.attentionLabel === "Waiting on worker");
   const signal = blocker || waiting ? row.attentionLabel : null;
+  const showElapsed =
+    row.startedAtMs !== null && (row.completedAtMs !== null || (row.active && !row.needsAttention));
   return (
     <button
       data-open={row.isOpenInRightPanel}
@@ -384,10 +388,12 @@ function WorkerLink({
           {signal}
         </span>
       ) : null}
-      <span className="t3-captains-title">{row.title}</span>
-      {row.modelLabel || row.machineLabel ? (
+      <span className="t3-captains-title min-w-0 truncate">{row.title}</span>
+      {row.modelLabel || row.machineLabel || showElapsed ? (
         <span className="t3-captains-meta">
-          {row.modelLabel ? <span>{row.modelLabel}</span> : null}
+          {row.modelLabel ? (
+            <span className="t3-captains-model truncate">{row.modelLabel}</span>
+          ) : null}
           {row.machineLabel ? (
             <span className="t3-captains-machine" title={row.machineLabel}>
               {row.kind === "remote" ? (
@@ -398,20 +404,19 @@ function WorkerLink({
               <span className="truncate">{row.machineLabel}</span>
             </span>
           ) : null}
+          {showElapsed ? (
+            <AgentElapsed
+              compact
+              environmentId={environmentId}
+              agent={{
+                status: row.completedAtMs === null ? "running" : "completed",
+                startedAt: new Date(row.startedAtMs).toISOString(),
+                completedAt:
+                  row.completedAtMs === null ? null : new Date(row.completedAtMs).toISOString(),
+              }}
+            />
+          ) : null}
         </span>
-      ) : null}
-      {row.startedAtMs !== null &&
-      (row.completedAtMs !== null || (row.active && !row.needsAttention)) ? (
-        <AgentElapsed
-          compact
-          environmentId={environmentId}
-          agent={{
-            status: row.completedAtMs === null ? "running" : "completed",
-            startedAt: new Date(row.startedAtMs).toISOString(),
-            completedAt:
-              row.completedAtMs === null ? null : new Date(row.completedAtMs).toISOString(),
-          }}
-        />
       ) : null}
     </button>
   );

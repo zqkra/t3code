@@ -891,7 +891,6 @@ export function GeneralSettingsPanel() {
 
   return (
     <SettingsPageContainer>
-      <LayoutModePicker />
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
         <SettingsRow
@@ -947,6 +946,7 @@ export function GeneralSettingsPanel() {
       </SettingsSection>
 
       <SettingsSection id="sidebar" title={gt`Sidebar`}>
+        <LayoutModePicker />
         <SidebarNavigationSettings />
         <SettingsRow
           {...setting("project-grouping")}

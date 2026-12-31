@@ -1,7 +1,7 @@
 import { useGT } from "gt-react";
 import { CheckIcon } from "lucide-react";
 import { useId } from "react";
-import { SettingsSection } from "../settings/settingsLayout";
+import { SettingsRow } from "../settings/settingsLayout";
 import { useSessionTabsStore } from "./sessionTabsStore";
 import "./sessionTabs.css";
 
@@ -12,44 +12,45 @@ export function LayoutModePicker() {
   const setLayout = useSessionTabsStore((state) => state.setLayoutMode);
   const title = gt`Layout`;
   return (
-    <SettingsSection
+    <SettingsRow
       title={title}
-      variant="plain"
+      devicePreference
       description={gt`Show sessions as tabs or as a list in the sidebar`}
-    >
-      <div
-        role="radiogroup"
-        aria-label={title}
-        className="grid max-w-md grid-cols-2 gap-3 px-3 sm:px-4"
-      >
-        {(["tabs", "sidebar"] as const).map((mode) => (
-          <label key={mode} data-layout-choice="">
-            <input
-              className="sr-only"
-              type="radio"
-              role="radio"
-              name={name}
-              value={mode}
-              checked={layout === mode}
-              aria-checked={layout === mode}
-              onChange={() => setLayout(mode)}
-            />
-            <span aria-hidden data-layout-preview="" data-mode={mode}>
-              <span>
-                <i />
-                <i />
-                <i />
+      control={
+        <div
+          role="radiogroup"
+          aria-label={title}
+          className="grid w-[270px] max-w-full grid-cols-2 gap-2.5"
+        >
+          {(["tabs", "sidebar"] as const).map((mode) => (
+            <label key={mode} data-layout-choice="">
+              <input
+                className="sr-only"
+                type="radio"
+                role="radio"
+                name={name}
+                value={mode}
+                checked={layout === mode}
+                aria-checked={layout === mode}
+                onChange={() => setLayout(mode)}
+              />
+              <span aria-hidden data-layout-preview="" data-mode={mode}>
+                <span>
+                  <i />
+                  <i />
+                  <i />
+                </span>
               </span>
-            </span>
-            {mode === "tabs" ? gt`Tabs` : gt`Sidebar`}
-            {layout === mode && (
-              <span className="absolute end-2 top-2 grid size-4 place-items-center rounded-full bg-primary text-primary-foreground">
-                <CheckIcon aria-hidden size={11} strokeWidth={3} />
-              </span>
-            )}
-          </label>
-        ))}
-      </div>
-    </SettingsSection>
+              {mode === "tabs" ? gt`Tabs` : gt`Sidebar`}
+              {layout === mode && (
+                <span className="absolute end-1.5 top-1.5 grid size-4 place-items-center rounded-full bg-primary text-primary-foreground">
+                  <CheckIcon aria-hidden size={11} strokeWidth={3} />
+                </span>
+              )}
+            </label>
+          ))}
+        </div>
+      }
+    />
   );
 }
