@@ -119,6 +119,9 @@ export function createNewThreadHandler(router: AnyRouter) {
        * never the project's ordinary draft, and an ordinary call never opens or changes it.
        */
       group?: ThreadGroup;
+      // captains:hook:isolated-draft-key
+      /** Private logical draft slot (e.g. a Captain coordinator) with no ThreadGroup attached. */
+      isolatedKey?: string;
     },
   ): Promise<{ draftId: DraftId; threadId: ThreadId } | null> => {
     const projects = readProjects();
@@ -270,9 +273,12 @@ export function createNewThreadHandler(router: AnyRouter) {
       };
       return { envMode, applyProjectFile };
     };
-    const logicalProjectKey = project
-      ? deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings)
-      : scopedProjectKey(projectRef);
+    // captains:hook:isolated-draft-key
+    const logicalProjectKey =
+      options?.isolatedKey ??
+      (project
+        ? deriveLogicalProjectKeyFromSettings(project, projectGroupingSettings)
+        : scopedProjectKey(projectRef));
     const hasBranchOption = options?.branch !== undefined;
     const hasWorktreePathOption = options?.worktreePath !== undefined;
     const hasEnvModeOption = options?.envMode !== undefined;

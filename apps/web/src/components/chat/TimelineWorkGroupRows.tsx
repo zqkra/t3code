@@ -16,6 +16,7 @@ import { resolveWorkGroupScrollAnchor } from "@t3tools/client-runtime/work-log/s
 import { useAssetUrls } from "~/assets/assetUrls";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import { tickTextContent } from "~/lib/tickTextContent";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import { T, useGT, useMessages, plural, part } from "gt-react";
@@ -119,13 +120,31 @@ export const WorkGroupSection = memo(function WorkGroupSection({
   );
 });
 
-function WorkingTimer({ createdAt }: { createdAt: string }) {
+function ActivityElapsed({ createdAt }: { createdAt: string | null }) {
+  if (!createdAt || !Number.isFinite(Date.parse(createdAt))) return null;
+  return (
+    <span className="shrink-0 text-xs tabular-nums text-muted-foreground/60">
+      <WorkingTimer createdAt={createdAt} delayed />
+    </span>
+  );
+}
+
+function WorkingTimer({
+  createdAt,
+  delayed,
+}: {
+  createdAt: string;
+  delayed?: boolean | undefined;
+}) {
   const m = useMessages();
   const { activeThreadEnvironmentId } = use(TimelineRowCtx);
   return (
     <span
       ref={tickTextContent(
-        () => formatWorkingTimerNow(createdAt, activeThreadEnvironmentId, m),
+        (now) =>
+          delayed && toServerClock(activeThreadEnvironmentId, now) - Date.parse(createdAt) < 1000
+            ? ""
+            : formatWorkingTimerNow(createdAt, activeThreadEnvironmentId, m),
         true,
       )}
       className="tabular-nums"
@@ -389,7 +408,6 @@ export function WorkDisclosure({
         {!expanded && count > 0 ? (
           <>
             {" "}
-            ·{" "}
             {gt`${plural({ count }, { one: part`${{ count }} active agent`, other: part`${{ count }} active agents` })}`}
           </>
         ) : null}
@@ -441,6 +459,7 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
             {shimmer ? <ActivityShimmerOverlay>{label}</ActivityShimmerOverlay> : null}
           </span>
         )}
+        {!compacting ? <ActivityElapsed createdAt={row.createdAt} /> : null}
         {backgroundWorktreeSetup ? (
           <BackgroundWorktreeSetupChip snapshot={backgroundWorktreeSetup} />
         ) : null}
@@ -761,38 +780,41 @@ export function LiveWorkEntryTimelineRow({
           wrapLabel
         />
       ) : null}
-      <LiveActivityRow
-        label={
-          thoughtIsStatus ? (
-            row.active ? (
-              gt`Thinking`
+      <div className="flex max-w-full min-w-0 items-center gap-2">
+        <LiveActivityRow
+          label={
+            thoughtIsStatus ? (
+              row.active ? (
+                gt`Thinking`
+              ) : (
+                gt`Thought`
+              )
+            ) : thoughtPreview !== null ? (
+              <ChatMarkdown
+                inline
+                text={thoughtPreview}
+                cwd={ctx.markdownCwd}
+                parseRawHtml={false}
+                extensions={
+                  row.active
+                    ? thoughtPreviewMarkdown(gt`Thinking`)
+                    : thoughtPreviewMarkdown(gt`Thought`)
+                }
+              />
+            ) : threadLabel ? (
+              <ThreadReadLabel label={threadLabel} linked={false} />
             ) : (
-              gt`Thought`
+              label
             )
-          ) : thoughtPreview !== null ? (
-            <ChatMarkdown
-              inline
-              text={thoughtPreview}
-              cwd={ctx.markdownCwd}
-              parseRawHtml={false}
-              extensions={
-                row.active
-                  ? thoughtPreviewMarkdown(gt`Thinking`)
-                  : thoughtPreviewMarkdown(gt`Thought`)
-              }
-            />
-          ) : threadLabel ? (
-            <ThreadReadLabel label={threadLabel} linked={false} />
-          ) : (
-            label
-          )
-        }
-        dir={thoughtPreview === null ? undefined : thoughtPreviewDirection(thoughtPreview)}
-        iconName={workEntryIconName(row.entry)}
-        toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
-        failed={failed}
-        active={row.active}
-      />
+          }
+          dir={thoughtPreview === null ? undefined : thoughtPreviewDirection(thoughtPreview)}
+          iconName={workEntryIconName(row.entry)}
+          toolIcon={row.entry.toolIcon ?? row.entry.toolSource?.icon ?? serverIcon}
+          failed={failed}
+          active={row.active}
+        />
+        {row.active ? <ActivityElapsed createdAt={row.entry.createdAt} /> : null}
+      </div>
     </button>
   );
 }

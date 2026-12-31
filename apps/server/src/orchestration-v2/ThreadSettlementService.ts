@@ -30,6 +30,8 @@ import * as Semaphore from "effect/Semaphore";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { getCaptainRegistry } from "../captains/captainService.ts";
+import * as ServerConfig from "../config.ts";
 import * as GitManager from "../git/GitManager.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -476,9 +478,26 @@ export const make = Effect.gen(function* () {
     for (const [key, readAtMs] of quietOpenReadAt) {
       if (nowMs - readAtMs >= QUIET_SYNC_INTERVAL_MS) quietOpenReadAt.delete(key);
     }
+    // captains:hook:skip-auto-settle
+    const captainConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const captainRegistry = Option.isSome(captainConfig)
+      ? getCaptainRegistry(captainConfig.value.stateDir)
+      : null;
+    const hiddenByCaptains = captainRegistry?.hiddenThreadIds() ?? new Set<string>();
+    const isCaptainOwnedThread = (thread: ProjectionStore.ProjectionSettlementCandidate) => {
+      if (captainRegistry === null) return false;
+      if (hiddenByCaptains.has(thread.id)) return true;
+      if (captainRegistry.findByCoordinatorThreadId(thread.id) !== null) return true;
+      const ancestorIds = [
+        ...(thread.lineage.parentThreadId === null ? [] : [thread.lineage.parentThreadId]),
+        ...(thread.lineage.rootThreadId === null ? [] : [thread.lineage.rootThreadId]),
+      ];
+      return captainRegistry.findOwnerOfWorkerThread(thread.id, ancestorIds) !== null;
+    };
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter(
       (thread) =>
+        !isCaptainOwnedThread(thread) &&
         (automaticSettlementEnabled || settlesWithoutTimer(thread)) &&
         isAutoSettlementCandidate(thread, nowMs),
     );
@@ -697,6 +716,7 @@ export const make = Effect.gen(function* () {
           reference.repository.toLowerCase() === mergedPullRequest.repository.toLowerCase() &&
           reference.number === mergedPullRequest.number;
         if (!matchesMerge && !projects.has(reference.projectId)) {
+          if (isCaptainOwnedThread(thread)) return undefined;
           return yield* Effect.die(new Error("linked pull request project not found"));
         }
         const readKey = quietReadKey(reference);
@@ -756,6 +776,7 @@ export const make = Effect.gen(function* () {
       if (thread.branch === null) return null;
       const cwd = lookupCwdByThreadId.get(thread.id);
       if (cwd === undefined) {
+        if (isCaptainOwnedThread(thread)) return undefined;
         return yield* Effect.die(new Error("thread project not found"));
       }
       const refresh = group.filter((member) => shellClosedThreads.delete(member.id)).length > 0;

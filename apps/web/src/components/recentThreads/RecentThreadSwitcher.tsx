@@ -16,10 +16,11 @@ import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 import { useRouter, type AnyRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { use, useId, useState, useSyncExternalStore } from "react";
+import { use, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 import { resolveShortcutCommand } from "../../keybindings";
+import { useCaptainInternalThreadKeys } from "../../captains/captainStore";
 import { isEditableFocused } from "../../lib/editableFocus";
 import { readPagePanelRef } from "../../state/pagePanel";
 import { primaryServerKeybindingsAtom } from "../../state/server";
@@ -90,7 +91,11 @@ function takeEvent(event: KeyboardEvent) {
   event.stopImmediatePropagation();
 }
 
-function createRecentThreadSwitcher(router: AnyRouter, registry: AtomRegistry.AtomRegistry) {
+function createRecentThreadSwitcher(
+  router: AnyRouter,
+  registry: AtomRegistry.AtomRegistry,
+  readCaptainOwnedThreadKeys: () => ReadonlySet<string>,
+) {
   let view: SwitcherView | null = null;
   let showTimer: ReturnType<typeof setTimeout> | null = null;
   let releaseKeys: (() => void) | null = null;
@@ -103,9 +108,16 @@ function createRecentThreadSwitcher(router: AnyRouter, registry: AtomRegistry.At
       .get(environmentThreadShells.visibleThreadShellsAtom)
       .filter((t) => t.archivedAt === null);
     const moved = movedThreadCopyKeys(active);
+    const captainOwnedThreadKeys = readCaptainOwnedThreadKeys();
     return new Set(
       active
         .filter((t) => !moved.has(threadKey(scopeThreadRef(t.environmentId, t.id))))
+        .filter(
+          (t) =>
+            captainOwnedThreadKeys.size === 0 ||
+            (!captainOwnedThreadKeys.has(threadKeyOf(t)) &&
+              !captainOwnedThreadKeys.has(t.id)),
+        )
         .map(threadKeyOf),
     );
   };
@@ -250,7 +262,16 @@ export function RecentThreadSwitcher() {
   const router = useRouter();
   const registry = use(RegistryContext);
   const [liveRegion, setLiveRegion] = useState<HTMLElement | null>(null);
-  const [switcher] = useState(() => createRecentThreadSwitcher(router, registry));
+  // captains:hook:recent-switcher-filter
+  const captainOwnedThreadKeys = useCaptainInternalThreadKeys();
+  const captainOwnedThreadKeysRef = useRef(captainOwnedThreadKeys);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- publishes Captain-owned keys to the long-lived switcher callbacks
+  useLayoutEffect(() => {
+    captainOwnedThreadKeysRef.current = captainOwnedThreadKeys;
+  }, [captainOwnedThreadKeys]);
+  const [switcher] = useState(() =>
+    createRecentThreadSwitcher(router, registry, () => captainOwnedThreadKeysRef.current),
+  );
   const view = useSyncExternalStore(switcher.subscribe, switcher.getSnapshot, switcher.getSnapshot);
 
   return (

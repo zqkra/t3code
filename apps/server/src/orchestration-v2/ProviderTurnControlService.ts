@@ -20,6 +20,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { getCaptainRegistry } from "../captains/captainService.ts";
+import * as ServerConfig from "../config.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import { isLaunchCompletion, withMessageReferences } from "./NotificationMailbox.ts";
@@ -436,6 +438,35 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          // captains:hook:steer-piggyback
+          const captainConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+          const captainRegistry = Option.isSome(captainConfig)
+            ? getCaptainRegistry(captainConfig.value.stateDir)
+            : null;
+          const coordinator =
+            captainRegistry?.findByCoordinatorThreadId(input.threadId) ?? null;
+          const isInternalReport = storedMessage.text
+            .trimStart()
+            .startsWith("[Captain internal report]");
+          const isHumanTurn =
+            storedMessage.createdBy === "user" &&
+            storedMessage.creationSource !== "server" &&
+            !isInternalReport;
+          const captainPiggyback =
+            coordinator !== null && captainRegistry !== null && !isInternalReport
+              ? captainRegistry.peekUserTurnPiggyback(coordinator.id)
+              : null;
+          const steeredText = withMessageSenderNote(
+            message,
+            projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            }),
+          );
+          const text =
+            captainPiggyback !== null && captainPiggyback.payload.trim().length > 0
+              ? `${steeredText}\n\n[Captain pending updates]\n${captainPiggyback.payload.trim()}\n[/Captain pending updates]`
+              : steeredText;
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -449,13 +480,7 @@ export const layer: Layer.Layer<
               ...(isLaunchCompletion(storedMessage) ? { requeuedIfUnread: true } : {}),
               message: {
                 messageId: message.id,
-                text: withMessageSenderNote(
-                  message,
-                  projectComposerContextForProvider({
-                    text: message.text,
-                    records: message.context?.records ?? [],
-                  }),
-                ),
+                text,
                 attachments: message.attachments,
                 createdBy: message.createdBy,
                 creationSource: message.creationSource,
@@ -501,6 +526,13 @@ export const layer: Layer.Layer<
                 }),
               ),
             );
+          if (coordinator !== null && captainRegistry !== null) {
+            captainRegistry.commitUserTurnPiggyback(
+              coordinator.id,
+              captainPiggyback?.keys ?? [],
+              { resetHops: isHumanTurn },
+            );
+          }
         },
         (effect, input) =>
           effect.pipe(

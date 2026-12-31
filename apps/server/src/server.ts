@@ -10,6 +10,7 @@ import * as PullRequestSyncReactor from "./orchestration-v2/PullRequestSyncReact
 import * as AgentPullRequestEnds from "./orchestration-v2/AgentPullRequestEnds.ts";
 import * as PullRequestWatchReactor from "./orchestration-v2/PullRequestWatchReactor.ts";
 import * as DelegatedTaskQuestionReactor from "./orchestration-v2/DelegatedTaskQuestionReactor.ts";
+import * as CaptainOrchestrationReactor from "./captains/CaptainOrchestrationReactor.ts";
 import * as MilestoneHub from "./milestones/MilestoneHub.ts";
 import * as OrchestrationMilestones from "./milestones/OrchestrationMilestones.ts";
 // Effect wraps this raw Node HTTP server after its startup and write-error guards attach.
@@ -449,7 +450,7 @@ const layerHttpServer = Layer.unwrap(
         port: config.port,
         gracefulShutdownTimeout: HTTP_PREEMPTIVE_SHUTDOWN_GRACE_MS,
         // Context takeover stays enabled (ws default) so the compression
-        // window is shared across frames — that also makes small frames cheap
+        // window is shared across frames - that also makes small frames cheap
         // to compress, so no size threshold is set (ws only honors
         // `threshold` when context takeover is disabled).
         websocket: { perMessageDeflate: true },
@@ -853,6 +854,16 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
       yield* service.start();
     }),
   ).pipe(Layer.provide(DelegatedTaskQuestionReactor.layer), Layer.provide(ProjectionStoreV2.layer)),
+  // captains:hook:server-reactor
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const service = yield* CaptainOrchestrationReactor.CaptainOrchestrationReactor;
+      yield* service.start();
+    }),
+  ).pipe(
+    Layer.provide(CaptainOrchestrationReactor.layer),
+    Layer.provide(ProjectionStoreV2.layer),
+  ),
   Layer.effectDiscard(
     Effect.gen(function* () {
       yield* (yield* OrchestrationMilestones.OrchestrationMilestones).start();

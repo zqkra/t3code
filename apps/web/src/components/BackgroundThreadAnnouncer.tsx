@@ -4,6 +4,11 @@ import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import type { AnyRouter } from "@tanstack/react-router";
 import type * as AtomRegistry from "effect/reactivity/AtomRegistry";
 
+import {
+  collectCaptainOwnedThreadKeys,
+  isCaptainHydrationPending,
+  useCaptainStore,
+} from "../captains/captainStore";
 import type { MessageResolver } from "../i18n/messages";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { createLiveRegion } from "../hooks/useLiveRegion";
@@ -17,6 +22,23 @@ import {
   resolveBackgroundThreadRequest,
   resolveBackgroundThreadRunStatus,
 } from "./backgroundThreadAnnouncement";
+
+function collectCaptainInternalThreadKeys(
+  profiles: Parameters<typeof collectCaptainOwnedThreadKeys>[0],
+  shells: Parameters<typeof collectCaptainOwnedThreadKeys>[1],
+): ReadonlySet<string> {
+  const owned = collectCaptainOwnedThreadKeys(profiles, shells);
+  if (owned.size === 0) return owned;
+  const internal = new Set(owned);
+  for (const profile of profiles) {
+    for (const id of [profile.coordinatorThreadId, profile.draftId]) {
+      if (!id) continue;
+      internal.delete(id);
+      if (profile.environmentId) internal.delete(`${profile.environmentId}:${id}`);
+    }
+  }
+  return internal;
+}
 
 const backgroundThreadLiveRegion = createLiveRegion();
 const attachBackgroundThreadRegion = backgroundThreadLiveRegion.attach;
@@ -44,13 +66,22 @@ export function startBackgroundThreadAnnouncements(
     const threads = registry.get(environmentThreadShells.quietThreadShellsAtom);
     const liveEnvironmentIds = registry.get(liveShellEnvironmentIdsAtom);
     const now = new Date().toISOString();
+    // captains:hook:announcer-filter
+    const captainStore = useCaptainStore.getState();
+    if (!captainStore.hydrated && isCaptainHydrationPending()) return;
+    const captainInternalThreadKeys = collectCaptainInternalThreadKeys(
+      captainStore.profiles,
+      registry.get(environmentThreadShells.threadShellsAtom),
+    );
     const snapshots: BackgroundThreadSnapshot[] = [];
     for (const thread of threads) {
       // Subagents and side chats have no row of their own; their requests surface on the parent.
       if (thread.archivedAt !== null || !isListedThreadLineage(thread.lineage)) continue;
       if (!liveEnvironmentIds.has(thread.environmentId)) continue;
+      const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+      if (captainInternalThreadKeys.has(key) || captainInternalThreadKeys.has(thread.id)) continue;
       snapshots.push({
-        key: scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+        key,
         title: thread.title,
         ...resolveBackgroundThreadRequest(thread),
         runId: thread.latestRun?.runId ?? null,
@@ -77,6 +108,7 @@ export function startBackgroundThreadAnnouncements(
     registry.subscribe(liveShellEnvironmentIdsAtom, update),
     router.subscribe("onResolved", updateOpenThread),
     useComposerDraftStore.subscribe(updateOpenThread),
+    useCaptainStore.subscribe(update),
   ];
   update();
   return () => {

@@ -140,6 +140,9 @@ import {
 import { outputRequestProblem } from "./runOutput.ts";
 import { BACKGROUND_WORK_REFUSALS, userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+// captains:hook:stop-preserves-crew
+import * as ServerConfig from "../config.ts";
+import { getCaptainRegistry } from "../captains/captainService.ts";
 import { ServerActivation, withoutParentSpan } from "../serverActivation.ts";
 import { recordThreadOpen } from "@t3tools/shared/paletteSearch";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -17069,9 +17072,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     } = yield* loadProjectionForCommand(command, ["messages"], {
       messageIds: [run.userMessageId],
     });
+    // captains:hook:stop-preserves-crew
+    const captainCoordinator = yield* Effect.serviceOption(ServerConfig.ServerConfig).pipe(
+      Effect.map(
+        (cfg) =>
+          Option.isSome(cfg) &&
+          getCaptainRegistry(cfg.value.stateDir).findByCoordinatorThreadId(command.threadId) !==
+            null,
+      ),
+    );
     const completionCohortRunId = completionMessage?.delegatedCompletion?.parentRunId ?? run.id;
     const stopRemainingWork = () =>
-      (command.holdQueue === true
+      (command.holdQueue === true && !captainCoordinator
         ? holdStoppedThread({
             command,
             events,
@@ -17129,8 +17141,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.stoppedBy === undefined ? {} : { stoppedBy: command.stoppedBy }),
     };
 
-    // Stop and Force stop end the thread's work; a plain interrupt ends only the turn.
-    const keepDelegatedTasks = command.holdQueue !== true && command.allowAlreadySettled !== true;
+    // Stop and Force stop end an ordinary thread's work; on a Captain coordinator, Stop ends only
+    // the Captain's own turn so its delegated crew keeps running independently.
+    const keepDelegatedTasks =
+      captainCoordinator || (command.holdQueue !== true && command.allowAlreadySettled !== true);
     const interruptScope = keepDelegatedTasks ? { keepDelegatedTasks: true as const } : {};
     const additionalInterrupts = new Map<ProviderThreadId, PendingOrchestrationEffectV2>();
     const addInterrupt = Effect.fnUntraced(function* (
@@ -17721,8 +17735,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const projection = { ...records, turnItems };
     if (projection.thread.deletedAt !== null) return undefined;
+    // captains:hook:stop-preserves-crew
+    const captainCoordinator = yield* Effect.serviceOption(ServerConfig.ServerConfig).pipe(
+      Effect.map(
+        (cfg) =>
+          Option.isSome(cfg) &&
+          getCaptainRegistry(cfg.value.stateDir).findByCoordinatorThreadId(command.threadId) !==
+            null,
+      ),
+    );
     // Queued after the interrupt, since a thread's effects run in order.
     const stopDelegatedTasks =
+      captainCoordinator ||
       command.stopDelegatedTasks === false ||
       !projection.subagents.some(
         (task) =>
@@ -17770,7 +17794,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const enqueued = yield* Ref.get(interruptEffects);
         yield* Ref.update(events, (existing) => [...existing, ...written]);
         yield* Ref.update(effects, (existing) => [...existing, ...enqueued]);
-        yield* cancelIdleOrphans({ command, events, projection });
+        if (!captainCoordinator) {
+          yield* cancelIdleOrphans({ command, events, projection });
+        }
         yield* stopDelegatedTasks;
         return interrupted.value;
       }
@@ -17835,8 +17861,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       });
     }
-    yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
-    yield* cancelIdleOrphans({ command, events, projection });
+    if (!captainCoordinator) {
+      yield* holdStoppedThread({ command, events, projection, cohortRunIds: [], now });
+      yield* cancelIdleOrphans({ command, events, projection });
+    }
     yield* stopDelegatedTasks;
     return undefined;
   });
@@ -20063,7 +20091,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           break;
         }
         cancelUnsettledEffects = yield* dispatchRunInterrupt(command, events, effects);
-        if (command.holdQueue === true) {
+        // captains:hook:stop-preserves-crew
+        const stopIsCaptainCoordinator = yield* Effect.serviceOption(
+          ServerConfig.ServerConfig,
+        ).pipe(
+          Effect.map(
+            (cfg) =>
+              Option.isSome(cfg) &&
+              getCaptainRegistry(cfg.value.stateDir).findByCoordinatorThreadId(command.threadId) !==
+                null,
+          ),
+        );
+        if (command.holdQueue === true && !stopIsCaptainCoordinator) {
           // Stop must still commit when a child can't be read, so a failed repair's
           // partial events are dropped.
           const repairEvents = yield* Ref.make(yield* Ref.get(events));

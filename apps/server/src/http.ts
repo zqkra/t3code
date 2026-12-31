@@ -60,6 +60,8 @@ import * as OtlpTracer from "effect/observability/OtlpTracer";
 import * as OtlpSerialization from "effect/observability/OtlpSerialization";
 
 import * as ServerConfig from "./config.ts";
+// captains:hook:server-routes
+import { layerCaptainsRoutes } from "./captains/httpRoutes.ts";
 import { ASSET_ROUTE_PREFIX, readMcpAppHtml, resolveAsset } from "./assets/AssetAccess.ts";
 import { sourceControlMediaResponse } from "./assets/sourceControlMediaResponse.ts";
 import { statMediaFile, streamMediaFile, type OpenMediaFile } from "./assets/MediaFile.ts";
@@ -1263,10 +1265,14 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
   }),
 );
 
-export const layerStaticAndDevRoute = Layer.unwrap(
-  loadImmutableBuildAssets.pipe(
-    Effect.map((assets) =>
-      HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets, new Map())),
+export const layerStaticAndDevRoute = Layer.merge(
+  // captains:hook:server-routes
+  layerCaptainsRoutes,
+  Layer.unwrap(
+    loadImmutableBuildAssets.pipe(
+      Effect.map((assets) =>
+        HttpRouter.add("GET", "*", handleStaticAndDevRequest(assets, new Map())),
+      ),
     ),
   ),
 );

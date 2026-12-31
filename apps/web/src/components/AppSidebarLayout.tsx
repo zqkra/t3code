@@ -43,6 +43,8 @@ import {
 import { BackgroundThreadAnnouncer } from "./BackgroundThreadAnnouncer";
 import { HistorySwipeNavigation } from "./HistorySwipeNavigation";
 import { RecentThreadSwitcher } from "./recentThreads/RecentThreadSwitcher";
+import { SessionTabsBar } from "./layout/SessionTabsBar";
+import { useSessionTabsStore } from "./layout/sessionTabsStore";
 import ThreadSidebar from "./Sidebar";
 import { SidebarBrandWidthProbe } from "./sidebar/SidebarChrome";
 import { isAppModalPage } from "./sidebar/mainAppLocation";
@@ -305,8 +307,9 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): () 
   // The provider mirrors the visibility it renders onto its wrapper, so the
   // committed state is readable when a key arrives.
   const readSidebarVisible = () =>
+    useSessionTabsStore.getState().layoutMode === "sidebar" &&
     shellElement.closest('[data-slot="sidebar-wrapper"]')?.getAttribute("data-sidebar-state") ===
-    "expanded";
+      "expanded";
   const disposers = [
     registerThreadUndoCommands(router, readSidebarVisible),
     registerNavigationHistoryCommands(router),
@@ -322,7 +325,13 @@ function registerAppShellCommands(router: AnyRouter, shellElement: Element): () 
   };
 }
 
-function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
+function SidebarControl({
+  showSidebar,
+  tabs,
+}: {
+  readonly showSidebar: boolean;
+  readonly tabs: boolean;
+}) {
   const gt = useGT();
   const router = useRouter();
   const usagePageOpen = useLocation({ select: (location) => location.pathname === "/usage" });
@@ -373,18 +382,31 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
 
       event.preventDefault();
       event.stopPropagation();
-      toggleSidebar();
+      if (
+        (tabs || useSessionTabsStore.getState().hasUsedTabs) &&
+        event.key.toLowerCase() === "b" &&
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey
+      ) {
+        if (!event.repeat) useSessionTabsStore.getState().setLayoutMode(tabs ? "sidebar" : "tabs");
+      } else if (tabs) {
+        useSessionTabsStore.getState().setLayoutMode("sidebar");
+      } else toggleSidebar();
     };
 
     window.addEventListener("keydown", onKeyDown, true);
     const unsubscribe = window.desktopBridge?.onMenuAction((action) => {
-      if (action === "sidebar.toggle") toggleSidebar();
+      if (action === "sidebar.toggle") {
+        if (tabs) useSessionTabsStore.getState().setLayoutMode("sidebar");
+        else toggleSidebar();
+      }
     });
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
       unsubscribe?.();
     };
-  }, [keybindings, router, showSidebar, toggleSidebar, usagePageOpen]);
+  }, [keybindings, router, showSidebar, tabs, toggleSidebar, usagePageOpen]);
 
   // The control lives as long as the shell, so it carries the shell's commands. Created
   // once so re-renders never re-register them.
@@ -398,11 +420,11 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
       ref={appShellCommandsRef}
       className={cn(
         "pointer-events-none fixed left-[var(--workspace-controls-left)] top-[var(--workspace-controls-top)] z-50 flex h-[var(--workspace-topbar-height)] items-center",
-        (mobileSidebarSheetMounted || wrappedOpen) && "hidden",
+        (tabs || mobileSidebarSheetMounted || wrappedOpen) && "hidden",
       )}
       data-sidebar-control=""
     >
-      {showSidebar ? (
+      {showSidebar && !tabs ? (
         <SharedTooltipTrigger
           render={
             <SidebarTrigger
@@ -434,6 +456,8 @@ export function AppSidebarLayout({
   showSidebar?: boolean;
 }) {
   const gt = useGT();
+  const layoutMode = useSessionTabsStore((state) => state.layoutMode);
+  const tabs = showSidebar && layoutMode === "tabs";
   const [sidebarRouteReveal] = useState<SidebarRouteReveal>(() => ({
     observedKey: null,
     pendingKey: null,
@@ -491,7 +515,7 @@ export function AppSidebarLayout({
         storageKey="chat_thread_sidebar_open"
         style={sidebarProviderStyle}
       >
-        {showSidebar ? (
+        {showSidebar && !tabs ? (
           <>
             <SidebarBrandWidthProbe isElectron={isElectron} onWidthChange={setBrandWidth} />
             <Sidebar
@@ -518,10 +542,22 @@ export function AppSidebarLayout({
             </Sidebar>
           </>
         ) : null}
-        {children}
+        {tabs ? (
+          <div
+            data-layout-mode="tabs"
+            className="flex h-dvh min-h-0 w-full flex-col overflow-hidden"
+          >
+            <SessionTabsBar />
+            <div data-session-tabs-content="" className="flex min-h-0 flex-1 overflow-hidden">
+              {children}
+            </div>
+          </div>
+        ) : (
+          children
+        )}
         <BackgroundThreadAnnouncer />
         <RecentThreadSwitcher />
-        <SidebarControl showSidebar={showSidebar} />
+        <SidebarControl showSidebar={showSidebar} tabs={tabs} />
         {isElectron ? <HistorySwipeNavigation /> : null}
       </SidebarProvider>
     </PanelAnimationSuppressionProvider>

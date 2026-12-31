@@ -1,0 +1,176 @@
+[data-layout-choice] {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--muted-foreground);
+  cursor: pointer;
+  text-align: center;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+}
+
+[data-layout-choice]:hover {
+  background: var(--surface-raised);
+}
+
+[data-layout-choice]:has(:checked) {
+  color: var(--foreground);
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 4%, var(--card));
+}
+
+[data-layout-choice]:has(:focus-visible),
+[data-session-tabs-bar] button:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+[data-layout-preview] {
+  display: flex;
+  height: 60px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--foreground) 3%, var(--background));
+}
+
+[data-layout-preview] > span {
+  display: flex;
+  gap: 3px;
+  padding: 4px;
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+}
+
+[data-layout-preview][data-mode="tabs"] > span {
+  width: 100%;
+  height: 15px;
+  padding-inline-end: 24%;
+}
+
+[data-layout-preview][data-mode="sidebar"] > span {
+  width: 32%;
+  flex-direction: column;
+  padding-top: 6px;
+}
+
+[data-layout-preview] i {
+  flex: 1;
+  max-height: 7px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--muted-foreground) 25%, transparent);
+}
+
+[data-layout-preview] i:first-child {
+  background: color-mix(in srgb, var(--primary) 74%, transparent);
+}
+
+[data-session-tabs-content] {
+  contain: layout;
+  --workspace-controls-left: 0px;
+  --workspace-controls-top: 0px;
+}
+
+[data-session-tabs-content] [data-slot="sidebar-inset"] {
+  height: 100%;
+  min-height: 0;
+}
+
+[data-session-tabs-bar] {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: var(--workspace-topbar-height);
+  padding-inline: var(--workspace-controls-left, 0px) var(--workspace-controls-right, 12px);
+  background: var(--background);
+  border-bottom: 1px solid var(--border);
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-session-tabs-bar] button,
+[data-session-tab] {
+  -webkit-app-region: no-drag;
+}
+
+[data-session-tabs-scroll] {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 5px 10px;
+  margin-inline-end: auto;
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    black 10px,
+    black calc(100% - 10px),
+    transparent
+  );
+}
+
+[data-session-tab],
+[data-session-tool],
+[data-session-tab-close] {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted-foreground);
+  border-radius: 7px;
+  height: 30px;
+}
+
+[data-session-tool] {
+  width: 30px;
+}
+
+[data-session-tool] svg {
+  width: 16px;
+  height: 16px;
+}
+
+[data-session-tab] {
+  position: relative;
+  padding-inline-end: 4px;
+  font-size: 13px;
+  scroll-margin-inline: 10px;
+}
+
+[data-session-tab]:hover,
+[data-session-tool]:is(:hover, [data-popup-open]),
+[data-session-tab-close]:hover {
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+
+[data-session-tab][data-active="true"],
+[data-session-tab][data-dragging="true"] {
+  color: var(--foreground);
+  background: var(--surface-raised, var(--card));
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+[data-session-tab][data-dragging="true"] {
+  z-index: 1;
+}
+
+[data-session-tab-close] {
+  width: 20px;
+  height: 20px;
+  border-radius: 4px;
+}
+
+@media (hover: hover) {
+  [data-session-tab]:not(:hover, :focus-within, [data-active="true"]) [data-session-tab-close] {
+    opacity: 0;
+  }
+}

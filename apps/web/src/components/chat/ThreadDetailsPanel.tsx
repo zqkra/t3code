@@ -27,6 +27,8 @@ import {
   type ThreadDetailsUsageInput,
 } from "./ThreadDetailsUsage";
 import { ThreadDetailsTasks } from "./ThreadDetailsTasks";
+// captains:hook:details-hide-lineage
+import { findCaptainByCoordinatorOrDraft, useCaptainStore } from "../../captains/captainStore";
 import type { TaskListPlan } from "../../session-logic";
 import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
 import {
@@ -173,6 +175,18 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
       ? { onCheckoutPullRequestRequest: props.onCheckoutPullRequestRequest }
       : {}),
   };
+
+  // captains:hook:details-hide-lineage
+  const isCaptainCoordinator = useCaptainStore(
+    (state) =>
+      findCaptainByCoordinatorOrDraft(
+        state.profiles,
+        props.threadId,
+        props.draftId,
+        props.environmentId,
+      ) !== undefined,
+  );
+  const showLineage = visible.lineage && !isCaptainCoordinator;
 
   return (
     <ThreadDetailsCard
@@ -331,11 +345,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               />
             ) : null,
           relationships:
-            density === "full" && !props.draftId && (visible.lineage || visible.sideChats) ? (
+            density === "full" && !props.draftId && (showLineage || visible.sideChats) ? (
               <ThreadRelationshipsPanel
                 environmentId={props.environmentId}
                 threadId={props.threadId}
-                showLineage={visible.lineage}
+                showLineage={showLineage}
                 showSideChats={visible.sideChats}
               />
             ) : null,

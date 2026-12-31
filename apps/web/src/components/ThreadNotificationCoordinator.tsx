@@ -1,4 +1,5 @@
 import { getMessages, msg, mSource } from "gt-react";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { MessageResolver } from "../i18n/messages";
 import {
   type EnvironmentThreadShell,
@@ -22,6 +23,11 @@ import {
   ShieldQuestionIcon,
 } from "lucide-react";
 
+import {
+  collectCaptainOwnedThreadKeys,
+  isCaptainHydrationPending,
+  useCaptainStore,
+} from "../captains/captainStore";
 import { getClientSettings, subscribeClientSettings } from "../hooks/useSettings";
 import { resolveThreadOpenRoute } from "../lib/sideChatPane";
 import { isWindowsPlatform } from "../lib/utils";
@@ -89,6 +95,23 @@ interface WatchedEnvironment {
   readonly gate: ReturnType<typeof createThreadNotificationGate<ThreadId>>;
 }
 
+function collectCaptainInternalThreadKeys(
+  profiles: Parameters<typeof collectCaptainOwnedThreadKeys>[0],
+  shells: Parameters<typeof collectCaptainOwnedThreadKeys>[1],
+): ReadonlySet<string> {
+  const owned = collectCaptainOwnedThreadKeys(profiles, shells);
+  if (owned.size === 0) return owned;
+  const internal = new Set(owned);
+  for (const profile of profiles) {
+    for (const id of [profile.coordinatorThreadId, profile.draftId]) {
+      if (!id) continue;
+      internal.delete(id);
+      if (profile.environmentId) internal.delete(`${profile.environmentId}:${id}`);
+    }
+  }
+  return internal;
+}
+
 /**
  * Turns thread status transitions in every connected environment into sounds, in-app toasts,
  * and desktop notifications, and keeps the dock badge in step with the unread ones.
@@ -119,6 +142,22 @@ export function startThreadNotifications(
       environmentId?: EnvironmentId;
       threadId?: ThreadId;
     };
+  // captains:hook:notification-filter
+  const isCaptainInternalThread = (environmentId: EnvironmentId, threadId: ThreadId): boolean => {
+    const { profiles, hydrated } = useCaptainStore.getState();
+    // Until Captain profiles load, a worker must not slip through as an ordinary thread.
+    if (!hydrated && isCaptainHydrationPending()) return true;
+    if (profiles.length === 0) return false;
+    const internalKeys = collectCaptainInternalThreadKeys(
+      profiles,
+      registry.get(environmentThreadShells.threadShellsAtom),
+    );
+    if (internalKeys.size === 0) return false;
+    return (
+      internalKeys.has(scopedThreadKey(scopeThreadRef(environmentId, threadId))) ||
+      internalKeys.has(threadId)
+    );
+  };
   /** The thread in the open tab of the route thread's panel. */
   const activePanelThreadId = (byThreadKey = useRightPanelStore.getState().byThreadKey) => {
     const { environmentId, threadId } = activeThread();
@@ -237,6 +276,7 @@ export function startThreadNotifications(
       const state = watched.get(ref.environmentId)?.previous.get(ref.threadId);
       return (
         hidden.has(key) ||
+        isCaptainInternalThread(ref.environmentId, ref.threadId) ||
         (live !== null && !live.has(key)) ||
         (scopedProjectKeys !== null && (!state || !inProjectScope(ref.environmentId, state.thread)))
       );
@@ -265,6 +305,7 @@ export function startThreadNotifications(
     const { thread, status } = state;
     if (
       !inProjectScope(environmentId, thread) ||
+      isCaptainInternalThread(environmentId, thread.id) ||
       registry
         .get(environmentThreadShells.hiddenThreadKeysAtom)
         .has(threadKey({ environmentId, threadId: thread.id }))
@@ -630,6 +671,10 @@ export function startThreadNotifications(
     registry.subscribe(environmentThreadShells.anyEnvironmentHidingAtom, closeHiddenPending),
     registry.subscribe(environmentThreadShells.threadRefsAtom, closeHiddenPending),
   ];
+  const unsubscribeCaptains = useCaptainStore.subscribe((state, previous) => {
+    if (state.profiles === previous.profiles && state.hydrated === previous.hydrated) return;
+    closeHiddenPending();
+  });
   const unsubscribeRoute = router.subscribe("onResolved", closeOpenedThreadNotifications);
   const unsubscribePanel = useRightPanelStore.subscribe((state, previous) => {
     if (state.byThreadKey === previous.byThreadKey) return;
@@ -645,6 +690,7 @@ export function startThreadNotifications(
     for (const unsubscribe of unsubscribeProjects) unsubscribe();
     unsubscribeEnvironmentIds();
     for (const unsubscribe of unsubscribeHidden) unsubscribe();
+    unsubscribeCaptains();
     unsubscribeRoute();
     unsubscribePanel();
     for (const entry of watched.values()) entry.unsubscribe();

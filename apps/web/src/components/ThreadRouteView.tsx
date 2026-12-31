@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { parseScopedThreadKey, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import {
+  parseScopedThreadKey,
+  scopedThreadKey,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import { parseThreadKey, threadKey } from "@t3tools/client-runtime/state/entities";
 import {
   threadErrorText,
@@ -10,9 +14,11 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import * as Option from "effect/Option";
 import { Link, Navigate, useNavigate, useRouterState } from "@tanstack/react-router";
 import { T, useMessages } from "gt-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 import ChatView from "./ChatView";
+import { openCaptainInternalThread } from "../captains/captainCrewData";
+import { resolveCaptainCoordinatorRef, useCaptains } from "../captains/captainStore";
 import { PoppedOutThreadState } from "./ThreadPopoutHost";
 import { WorkspacePageHeader } from "./WorkspacePageHeader";
 import { BackgroundThreadContext, HiddenThreadContext } from "./chat/backgroundThread";
@@ -101,6 +107,39 @@ export function ThreadRouteView({
     draftId === null ? null : store.getPromotedDraftRedirect(draftId),
   );
   const serverThreadRef = target.kind === "server" ? target.threadRef : null;
+  const serverRouteEnvironmentId = serverThreadRef?.environmentId ?? null;
+  const serverRouteThreadId = serverThreadRef?.threadId ?? null;
+  // captains:hook:worker-route-redirect
+  const captainProfiles = useCaptains();
+  const workerRedirectCaptain = useMemo(() => {
+    if (serverRouteEnvironmentId === null || serverRouteThreadId === null) return null;
+    const scopedKey = scopedThreadKey(
+      scopeThreadRef(serverRouteEnvironmentId, serverRouteThreadId),
+    );
+    let fallback: (typeof captainProfiles)[number] | undefined;
+    for (const profile of captainProfiles) {
+      if (!profile.coordinatorThreadId || !profile.environmentId) continue;
+      if (profile.coordinatorThreadId === serverRouteThreadId) continue;
+      if (profile.draftId && profile.draftId === serverRouteThreadId) continue;
+      const detached = profile.detachedThreadIds ?? [];
+      if (
+        detached.includes(serverRouteThreadId) ||
+        detached.includes(scopedKey) ||
+        detached.includes(`${profile.environmentId}:${serverRouteThreadId}`)
+      ) {
+        continue;
+      }
+      if (
+        !profile.internalThreadIds.includes(serverRouteThreadId) &&
+        !profile.internalThreadIds.includes(scopedKey)
+      ) {
+        continue;
+      }
+      if (profile.environmentId === serverRouteEnvironmentId) return profile;
+      fallback ??= profile;
+    }
+    return fallback ?? null;
+  }, [captainProfiles, serverRouteEnvironmentId, serverRouteThreadId]);
   const serverThreadShell = useQuietThreadShell(serverThreadRef);
   // One view per thread: its own window has the chat, so this one offers the way back.
   const poppedOut = useThreadPopout(serverThreadRef) !== undefined;
@@ -194,6 +233,43 @@ export function ThreadRouteView({
       }
     }
   }, [background, bootstrapComplete, navigate, navigating, renderState, target]);
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- redirects hidden Captain worker routes to their coordinator and opens the worker beside it
+  useEffect(() => {
+    if (
+      background ||
+      workerRedirectCaptain === null ||
+      serverRouteEnvironmentId === null ||
+      serverRouteThreadId === null
+    ) {
+      return;
+    }
+    const coordinatorRef = resolveCaptainCoordinatorRef(workerRedirectCaptain);
+    if (coordinatorRef === null || coordinatorRef.threadId === serverRouteThreadId) return;
+    const remote = coordinatorRef.environmentId !== serverRouteEnvironmentId;
+    openCaptainInternalThread(coordinatorRef, {
+      kind: remote ? "remote" : "local",
+      threadId: serverRouteThreadId,
+      environmentId: serverRouteEnvironmentId,
+      title: serverThreadShell?.title ?? "",
+      machineLabel: remote ? String(serverRouteEnvironmentId) : null,
+    });
+    void navigate({
+      to: "/$environmentId/$threadId",
+      params: {
+        environmentId: coordinatorRef.environmentId,
+        threadId: coordinatorRef.threadId,
+      },
+      replace: true,
+    });
+  }, [
+    background,
+    navigate,
+    serverRouteEnvironmentId,
+    serverRouteThreadId,
+    serverThreadShell?.title,
+    workerRedirectCaptain,
+  ]);
 
   let view: React.ReactNode = null;
   let redirect: React.ReactNode = null;

@@ -8,6 +8,15 @@ import {
   parseSideChatCommand,
 } from "@t3tools/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
+// captains:hook:composer-send-import
+import {
+  captainSupportsNonDestructiveSteering,
+  formatCaptainStatusSnapshot,
+  parseCaptainStatusQuery,
+  shouldSkipSteerForCaptain,
+} from "../../captains/captainSendHook";
+import { buildCaptainInternalThreadRows } from "../../captains/captainCrewData";
+import { findCaptainByDraft, useCaptainStore } from "../../captains/captainStore";
 import { armFreshSession, disarmFreshSession, readFreshSessionArm } from "./freshSessionArms";
 import {
   mergeDirectPreviewAnnotation,
@@ -37,6 +46,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { PreviewAnnotationPayload } from "@t3tools/contracts/ipc";
 import { DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { wasBootstrapThreadDeleted, wasLaunchThreadIdTaken } from "@t3tools/client-runtime/errors";
 import {
@@ -112,7 +122,12 @@ import {
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom, serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { startComposerTurn, threadEnvironment } from "../../state/threads";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  startComposerTurn,
+  threadEnvironment,
+} from "../../state/threads";
 import { vcsEnvironment } from "../../state/vcs";
 import { runMobileComposerTransition } from "./draftHeroTransition";
 import { useClientSettingsHydrated } from "../../hooks/useSettings";
@@ -191,6 +206,17 @@ const ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE = 3;
 
 function readEnvironmentPresentation(environmentId: EnvironmentId) {
   return appAtomRegistry.get(environmentPresentations.presentationsAtom).get(environmentId);
+}
+
+function readThreadProjection(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+): ThreadStructure | null {
+  return (
+    appAtomRegistry.get(
+      environmentThreadDetails.quietThreadAtom(scopeThreadRef(environmentId, threadId)),
+    )?.projection ?? null
+  );
 }
 
 function liveAttachmentCapabilities(
@@ -1131,6 +1157,45 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    // captains:hook:composer-send-prepare
+    const captainProfiles = useCaptainStore.getState().profiles;
+    const activeCaptain =
+      captainProfiles.find(
+        (profile) =>
+          profile.coordinatorThreadId === activeThread.id &&
+          (!profile.environmentId || profile.environmentId === environmentId),
+      ) ?? (input.draftId ? findCaptainByDraft(captainProfiles, input.draftId) : null);
+    const effectiveMessageText = messageTextForSend;
+    const captainHasPendingAttachments =
+      composerAttachmentsSnapshot.length > 0 ||
+      (isCurrentRouteThread() && composerRef.current?.hasPendingAttachments() === true);
+    if (activeCaptain && !captainHasPendingAttachments) {
+      const statusQuery = parseCaptainStatusQuery(messageTextForSend);
+      if (statusQuery !== null) {
+        const rows = buildCaptainInternalThreadRows(
+          activeCaptain,
+          appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
+        );
+        const snapshot = formatCaptainStatusSnapshot(activeCaptain, rows, statusQuery);
+        useCaptainStore.getState().setCaptainLocalNotes(activeCaptain.id, snapshot);
+        clearComposerDraftContent(composerDraftTarget);
+        writeToEditor("");
+        return;
+      }
+    }
+    const captainProjection = activeCaptain
+      ? readThreadProjection(environmentId, activeThread.id)
+      : null;
+    const captainCanSteer =
+      Boolean(activeCaptain) &&
+      (phase === "running" || phase === "connecting") &&
+      captainSupportsNonDestructiveSteering(captainProjection);
+    const effectiveDispatchMode =
+      shouldSkipSteerForCaptain(activeCaptain, captainCanSteer) &&
+      (phase === "running" || phase === "connecting") &&
+      (dispatchMode === "auto" || dispatchMode === "steer")
+        ? "queue"
+        : dispatchMode;
     const plainProjectBaseBranch = readWorktreeBaseBranch(activeProject);
     const {
       missingWorktreeBaseBranch,
@@ -1139,7 +1204,7 @@ export function useComposerSend(input: ComposerSendInput) {
       turnDispatchMode,
       shouldQueueBehindActiveRun,
     } = planComposerTurn({
-      messageText: messageTextForSend,
+      messageText: effectiveMessageText,
       sendQueuesBehindSetup,
       isServerThread,
       activeMessageCount,
@@ -1152,7 +1217,7 @@ export function useComposerSend(input: ComposerSendInput) {
       resumeCompactionTokens,
       keepFullHistory,
       phase,
-      dispatchMode,
+      dispatchMode: effectiveDispatchMode,
       freshContext: freshArm !== undefined,
     });
     if (missingWorktreeBaseBranch) {
@@ -1234,7 +1299,7 @@ export function useComposerSend(input: ComposerSendInput) {
       model: ctxSelectedModel,
       models: ctxSelectedProviderModels,
       effort: ctxSelectedPromptEffort,
-      text: messageTextForSend || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
+      text: effectiveMessageText || ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
     });
     if (
       isCurrentRouteThread() &&
