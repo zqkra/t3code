@@ -235,16 +235,24 @@ function remoteChildOfShell(shell: CaptainThreadShellInput): Record<string, unkn
   return recordOf(shell.remoteChild) ?? recordOf(source.remoteChild);
 }
 
+function compactModelSlug(modelSlug: string): string {
+  const slash = modelSlug.lastIndexOf("/");
+  return slash >= 0 && slash < modelSlug.length - 1 ? modelSlug.slice(slash + 1) : modelSlug;
+}
+
 function modelLabelFor(
   modelSlug: string | null,
   instanceId: string | null,
   labels: ReadonlyMap<string, string> | Readonly<Record<string, string>> | undefined,
 ): string | null {
   if (modelSlug === null) return null;
+  const shortSlug = compactModelSlug(modelSlug);
   return (
     labelFor(labels, `${instanceId ?? ""}:${modelSlug}`) ??
     labelFor(labels, modelSlug) ??
-    formatModelSlugName(modelSlug)
+    labelFor(labels, `${instanceId ?? ""}:${shortSlug}`) ??
+    labelFor(labels, shortSlug) ??
+    formatModelSlugName(shortSlug)
   );
 }
 

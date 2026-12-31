@@ -64,15 +64,18 @@ export function CaptainRunningDock({ threadRef, captain, ...background }: DockPr
 function Dock({ threadRef, captain, ...background }: DockProps & { captain: CaptainProfile }) {
   const crew = useCaptainCrewLifecycle(captain, threadRef);
   const { coordinatorWork, onStopCoordinator } = background;
-  const tasks = background.tasks.filter(
-    (task) =>
-      task.needsUserAction ||
-      task.kind !== "subagent" ||
-      !task.childThreadId ||
-      ![...crew.activeWorkers, ...crew.liveBlockers].some(
-        (row) => row.threadId === task.childThreadId,
-      ),
-  );
+  const crewRows = [...crew.activeWorkers, ...crew.liveBlockers];
+  const tasks = background.tasks.filter((task) => {
+    if (task.needsUserAction || task.kind !== "subagent") return true;
+    const desc = task.description?.trim().toLowerCase();
+    return !crewRows.some(
+      (row) =>
+        (task.childThreadId && row.threadId === task.childThreadId) ||
+        row.threadId === task.taskId ||
+        row.remoteChild?.threadId === task.taskId ||
+        (desc !== undefined && desc.length > 0 && row.title.trim().toLowerCase() === desc),
+    );
+  });
   const hasActivity =
     tasks.length ||
     crew.activeWorkers.length ||
