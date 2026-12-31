@@ -217,6 +217,21 @@ function Activity({
   const single = runningCount === 1 && !liveBlockers.length ? commands[0] : undefined;
   const directCommand = expanded ? undefined : single;
   const showCount = runningCount > 0 && !directCommand && (!direct || liveBlockers.length > 0);
+  const collapsedMultiSummary = !expanded && !directCommand && !direct;
+  const activeMachines = (() => {
+    const grouped = new Map<
+      string,
+      { key: string; label: string; kind: CaptainInternalThreadRow["kind"]; count: number }
+    >();
+    for (const row of activeWorkers) {
+      if (!row.machineLabel) continue;
+      const key = `${row.kind}:${row.machineLabel}`;
+      const existing = grouped.get(key);
+      if (existing) existing.count += 1;
+      else grouped.set(key, { key, label: row.machineLabel, kind: row.kind, count: 1 });
+    }
+    return [...grouped.values()].slice(0, 3);
+  })();
   const issues = issueCount === 1 ? "1 worker issue" : `${issueCount} worker issues`;
   const summary = [
     liveBlockers.length && `${liveBlockers.length} awaiting your response`,
@@ -252,16 +267,68 @@ function Activity({
             aria-label={`${expanded ? "Collapse" : "Expand"} thread activity, ${directCommand?.label ?? summary}`}
           >
             {expanded ? (
-              <span className="t3-captains-heading">Thread activity</span>
+              <>
+                <span className="t3-captains-heading">Thread activity</span>
+                {showCount ? <span>{`${runningCount} running`}</span> : null}
+                {issueCount > 0 && !liveBlockers.length ? (
+                  <span className={runningCount ? "t3-captains-secondary" : undefined}>
+                    {issues}
+                  </span>
+                ) : null}
+              </>
             ) : directCommand ? (
               directCommand.line
-            ) : !direct && runningCount > 0 ? (
-              <CaptainIndicator status={actionCount ? "action" : "working"} />
-            ) : null}
-            {showCount ? `${runningCount} running` : null}
-            {issueCount > 0 && !liveBlockers.length ? (
-              <span className={runningCount ? "t3-captains-secondary" : undefined}>{issues}</span>
-            ) : null}
+            ) : collapsedMultiSummary ? (
+              <>
+                <span className="t3-captains-summary-lead">
+                  {runningCount > 0 ? (
+                    <CaptainIndicator status={actionCount ? "action" : "working"} />
+                  ) : null}
+                  {showCount ? (
+                    <span className="t3-captains-heading">{`${runningCount} running`}</span>
+                  ) : null}
+                  {issueCount > 0 && !liveBlockers.length ? (
+                    <span className={runningCount ? "t3-captains-secondary" : "t3-captains-heading"}>
+                      {issues}
+                    </span>
+                  ) : null}
+                </span>
+                {activeMachines.length > 0 ? (
+                  <span className="t3-captains-summary-machines">
+                    {activeMachines.map((machine) => (
+                      <span
+                        key={machine.key}
+                        className="t3-captains-machine"
+                        title={
+                          machine.count > 1
+                            ? `${machine.label} (${machine.count})`
+                            : machine.label
+                        }
+                      >
+                        {machine.kind === "remote" ? (
+                          <ServerIcon size={12} aria-hidden />
+                        ) : (
+                          <LaptopIcon size={12} aria-hidden />
+                        )}
+                        <span className="truncate">{machine.label}</span>
+                        {machine.count > 1 ? (
+                          <span className="t3-captains-machine-count">{machine.count}</span>
+                        ) : null}
+                      </span>
+                    ))}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              <>
+                {showCount ? <span>{`${runningCount} running`}</span> : null}
+                {issueCount > 0 && !liveBlockers.length ? (
+                  <span className={runningCount ? "t3-captains-secondary" : undefined}>
+                    {issues}
+                  </span>
+                ) : null}
+              </>
+            )}
             <WorkspaceGlyph mark="next" />
           </CollapsibleTrigger>
           {commands.length > 0 && onStopBackgroundWork ? (

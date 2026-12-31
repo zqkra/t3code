@@ -96,8 +96,8 @@
   width: 100%;
   max-width: var(--chat-content-max-width);
   margin-inline: auto;
-  margin-block-end: 8px;
-  padding: 6px;
+  margin-block-end: 6px;
+  padding: 4px;
   border-radius: 1rem;
   --chat-composer-glass-surface: var(--card);
   --chat-composer-outline: rgb(0 0 0 / 8%);
@@ -210,12 +210,19 @@
     align-items: center;
     min-width: 0;
     height: 22px;
-    gap: 6px;
+    gap: 5px;
     padding-inline: 6px;
     border: 1px solid var(--cf-wash);
     border-radius: var(--radius-md);
     background: var(--cf-wash);
     color: color-mix(in srgb, var(--foreground) 74%, transparent);
+  }
+
+  & .t3-captains-machine-count {
+    flex: none;
+    color: var(--muted-foreground);
+    font-size: 0.6875rem;
+    font-variant-numeric: tabular-nums;
   }
 
   & .tabular-nums {
@@ -240,15 +247,26 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 32px;
+  min-height: 30px;
 
   & .t3-captains-disclosure:first-child {
     flex: 1;
     gap: 8px;
   }
 
-  & .t3-captains-disclosure:first-child:not(.t3-captains-row) > .t3-captains-status {
+  & .t3-captains-summary-lead {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    gap: 8px;
     margin-inline-end: auto;
+  }
+
+  & .t3-captains-summary-machines {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    gap: 6px;
   }
 
   &:has(.t3-captains-actions) {
@@ -370,6 +388,7 @@
 
 @container (width < 420px) {
   [data-captains] .t3-captains-summary .t3-captains-secondary,
+  [data-captains] .t3-captains-summary .t3-captains-summary-machines,
   [data-captains] .t3-captains-dock .t3-captains-model,
   [data-captains] .t3-captains-meta:has(> .t3-captains-model:only-child) {
     display: none;
