@@ -344,13 +344,32 @@ export function isHiddenCaptainInternalMessage(text: string | null | undefined):
   return false;
 }
 
+const LEAKED_SYNTHETIC_TURN_RE =
+  /^(?:user\s*\n\s*)?<\/?(?:USER_REQUEST|ADDITIONAL_METADATA|SYSTEM_MESSAGE|t3_context)\b/i;
+const LEAKED_PROMPT_TAG_RE = /<\/?(?:USER_REQUEST|ADDITIONAL_METADATA)\b/i;
+const LEAKED_USER_TURN_PREFIX = "user\n<user_request>";
+
+function isNoReplyMarkerLine(line: string): boolean {
+  const unwrapped = line.trim().replace(/^[`"'*_]+|[`"'*_]+$/g, "").trim();
+  const stripped = unwrapped.replace(/[.!]+$/, "").toLowerCase();
+  return stripped === CAPTAIN_NO_REPLY_MARKER.toLowerCase();
+}
+
 export function isSilentCaptainReply(text: string | null | undefined): boolean {
   if (text === null || text === undefined) return true;
   const trimmed = text.trim();
   if (trimmed.length === 0) return true;
-  const unwrapped = trimmed.replace(/^[`"'*_]+|[`"'*_]+$/g, "").trim();
-  const stripped = unwrapped.replace(/[.!]+$/, "").toLowerCase();
-  return stripped === CAPTAIN_NO_REPLY_MARKER.toLowerCase();
+  if (isNoReplyMarkerLine(trimmed)) return true;
+  const newline = trimmed.indexOf("\n");
+  if (newline < 0) return false;
+  const firstLine = trimmed.slice(0, newline);
+  const rest = trimmed.slice(newline + 1).trim();
+  if (!isNoReplyMarkerLine(firstLine)) return false;
+  return (
+    rest.length === 0 ||
+    LEAKED_SYNTHETIC_TURN_RE.test(rest) ||
+    LEAKED_PROMPT_TAG_RE.test(rest)
+  );
 }
 
 /** Suppresses `[no_reply_needed]` (and its streaming prefix) while the Captain streams a silent wake turn. */
@@ -359,6 +378,17 @@ export function isStreamingSilentCaptainReply(text: string | null | undefined): 
   const trimmed = text.trim();
   if (trimmed.length === 0) return false;
   if (isSilentCaptainReply(trimmed)) return true;
+  const newline = trimmed.indexOf("\n");
+  if (newline >= 0 && isNoReplyMarkerLine(trimmed.slice(0, newline))) {
+    const rest = trimmed.slice(newline + 1).trimStart().toLowerCase();
+    if (
+      rest.length === 0 ||
+      LEAKED_USER_TURN_PREFIX.startsWith(rest) ||
+      "<user_request>".startsWith(rest)
+    ) {
+      return true;
+    }
+  }
   const unwrapped = trimmed.replace(/^[`"'*_]+/, "").toLowerCase();
   return unwrapped.length > 0 && CAPTAIN_NO_REPLY_MARKER.toLowerCase().startsWith(unwrapped);
 }

@@ -1766,6 +1766,12 @@ describe("captainSendHook prompt preparation", () => {
     expect(isSilentCaptainReply("   \n ")).toBe(true);
     expect(isSilentCaptainReply("[no_reply_needed]")).toBe(true);
     expect(isSilentCaptainReply("[no_reply_needed].")).toBe(true);
+    expect(
+      isSilentCaptainReply(
+        '[no_reply_needed]\nuser\n<USER_REQUEST>\nDelegated task "W2" [completed]\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-31T14:43:29-05:00.\n</ADDITIONAL_METADATA>',
+      ),
+    ).toBe(true);
+    expect(isSilentCaptainReply("[no_reply_needed]\nActual user update here")).toBe(false);
     expect(isSilentCaptainReply("Here is the result")).toBe(false);
 
     const rows = [

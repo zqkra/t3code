@@ -252,10 +252,26 @@ const normalizeWorkerStatus = (raw: string): string => {
   return status;
 };
 
+const LEAKED_SYNTHETIC_TURN_RE =
+  /^(?:user\s*\n\s*)?<\/?(?:USER_REQUEST|ADDITIONAL_METADATA|SYSTEM_MESSAGE|t3_context)\b/i;
+
 const isSilentContent = (content: string): boolean => {
   const normalized = content.trim().toLowerCase();
   if (normalized.length === 0) return true;
   if (SILENT_MARKERS.has(normalized)) return true;
+  const newline = normalized.indexOf("\n");
+  if (newline >= 0) {
+    const firstLine = normalized.slice(0, newline).trim().replace(/[.!]+$/, "");
+    const rest = normalized.slice(newline + 1).trim();
+    if (
+      SILENT_MARKERS.has(firstLine) &&
+      (rest.length === 0 ||
+        LEAKED_SYNTHETIC_TURN_RE.test(rest) ||
+        /<\/?(?:user_request|additional_metadata)\b/i.test(rest))
+    ) {
+      return true;
+    }
+  }
   return normalized.replaceAll(/[.!\s]/g, "") === "";
 };
 
