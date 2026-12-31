@@ -22,7 +22,9 @@ import {
   CAPTAIN_PAINT_COUNT,
   emptyStudioDialogState,
   normalizeCaptainAppearance,
+  normalizeCaptainGroup,
   type CaptainAppearance,
+  type CaptainGroupMeta,
   type CaptainProfile,
   type CaptainProfileInput,
   type CaptainReaction,
@@ -109,6 +111,7 @@ function memoryOrLocalStorage(): CaptainStateStorage {
 const captainStorage = memoryOrLocalStorage();
 
 interface CaptainPersistedState {
+  readonly groups?: CaptainGroupMeta[];
   readonly profiles: CaptainProfile[];
 }
 
@@ -163,6 +166,7 @@ function resolveProfile(
     coordinatorThreadId: input.coordinatorThreadId ?? "",
     draftId: input.draftId ?? "",
     internalThreadIds: uniqueStrings(input.internalThreadIds ?? []),
+    group: normalizeCaptainGroup(input.group),
     order: typeof input.order === "number" && Number.isFinite(input.order) ? input.order : maxOrder + 1,
     createdAt: input.createdAt ?? createdAt,
     updatedAt: input.updatedAt ?? createdAt,
@@ -394,7 +398,24 @@ export interface CaptainContext {
   readonly charter: string;
 }
 
+// Server profiles carry names only. Keep inferred folders separate from local
+// metadata so remote renames do not leave empty copies on a fresh client.
+export function captainGroups(state: {
+  groups: readonly CaptainGroupMeta[];
+  profiles: readonly CaptainProfile[];
+}) {
+  const groups = new Map(state.groups.map((group) => [group.name.toLowerCase(), group]));
+  for (const profile of state.profiles) {
+    const name = profile.group?.trim();
+    if (name && !groups.has(name.toLowerCase())) {
+      groups.set(name.toLowerCase(), { id: "server:" + name.toLowerCase(), name });
+    }
+  }
+  return Array.from(groups.values());
+}
+
 export interface CaptainStoreState {
+  readonly groups: CaptainGroupMeta[];
   readonly profiles: CaptainProfile[];
   readonly hydrated: boolean;
   readonly studioDialog: CaptainStudioDialogState;
@@ -407,7 +428,15 @@ export interface CaptainStoreState {
   upsertCaptain: (profile: CaptainProfile) => void;
   updateCaptain: (id: string, patch: CaptainProfileInput | Partial<CaptainProfile>) => void;
   deleteCaptain: (id: string) => void;
-  reorderCaptains: (ids: ReadonlyArray<string>) => void;
+  reorderCaptains: (
+    ids: ReadonlyArray<string>,
+    groupOverrides?: Readonly<Record<string, string | null>>,
+  ) => void;
+  createCaptainGroup: (name: string) => void;
+  renameCaptainGroup: (oldName: string, newName: string) => void;
+  deleteCaptainGroup: (name: string) => void;
+  toggleCaptainGroupCollapsed: (name: string) => void;
+  moveCaptainToGroup: (id: string, group: string | null) => void;
   setCaptainLocalNotes: (id: string, notes: string) => void;
   setCaptainLearnedLessons: (
     id: string,
@@ -662,9 +691,22 @@ function mergeHydratedProfiles(
   ];
 }
 
+function moveGroupMembers(oldName: string, group: string | null, groups: CaptainGroupMeta[]) {
+  const state = useCaptainStore.getState();
+  const members = state.profiles.filter((p) => p.group?.toLowerCase() === oldName.toLowerCase());
+  const updatedAt = nowIso();
+  const ids = new Set(members.map((p) => p.id));
+  useCaptainStore.setState({
+    groups,
+    profiles: state.profiles.map((p) => (ids.has(p.id) ? { ...p, group, updatedAt } : p)),
+  });
+  for (const id of ids) pushCaptainPatch(id, { group, updatedAt });
+}
+
 export const useCaptainStore = create<CaptainStoreState>()(
   persist<CaptainStoreState, [], [], CaptainPersistedState>(
     (set, get) => ({
+      groups: [],
       profiles: [],
       hydrated: false,
       studioDialog: emptyStudioDialogState(),
@@ -785,7 +827,10 @@ export const useCaptainStore = create<CaptainStoreState>()(
         set({ profiles: next });
       },
       updateCaptain: (id, patch) => {
-        const input = patch as Partial<CaptainProfile>;
+        const input = {
+          ...(patch as Partial<CaptainProfile>),
+          ...(patch.group === undefined ? {} : { group: normalizeCaptainGroup(patch.group) }),
+        };
         const updatedAt = nowIso();
         const current = get().profiles.find((profile) => profile.id === id);
         const nextFace =
@@ -858,25 +903,80 @@ export const useCaptainStore = create<CaptainStoreState>()(
           restore();
         });
       },
-      reorderCaptains: (ids) => {
-        const position = new Map(ids.map((id, index) => [id, index]));
+      reorderCaptains: (ids, overrides = {}) => {
+        const current = get().profiles;
+        const byId = new Map(current.map((profile) => [profile.id, profile]));
+        const ordered = new Set([...ids, ...byId.keys()]);
         const updatedAt = nowIso();
-        const profiles = sortProfiles(
-          get().profiles.map((profile) => {
-            const nextOrder = position.get(profile.id);
-            return nextOrder === undefined
-              ? profile
-              : { ...profile, order: nextOrder, updatedAt };
-          }),
-        );
-        set({ profiles });
-        for (const profile of profiles) {
-          if (!position.has(profile.id)) continue;
-          pushCaptainPatch(profile.id, {
-            order: profile.order,
-            updatedAt,
-          });
+        const profiles: CaptainProfile[] = [];
+        const changed: CaptainProfile[] = [];
+        for (const id of ordered) {
+          const profile = byId.get(id);
+          if (!profile) continue;
+          const order = profiles.length;
+          const group = Object.hasOwn(overrides, id)
+            ? normalizeCaptainGroup(overrides[id])
+            : (profile.group ?? null);
+          if (profile.order === order && (profile.group ?? null) === group) {
+            profiles.push(profile);
+          } else {
+            const next = { ...profile, group, order, updatedAt };
+            profiles.push(next);
+            changed.push(next);
+          }
         }
+        if (!changed.length) return;
+        set({ profiles });
+        for (const { id, order, group } of changed) {
+          pushCaptainPatch(id, { order, group, updatedAt });
+        }
+      },
+      createCaptainGroup: (raw) => {
+        const name = normalizeCaptainGroup(raw);
+        const groups = captainGroups(get());
+        if (!name || groups.some((g) => g.name.toLowerCase() === name.toLowerCase())) return;
+        set({ groups: [...groups, { id: makeId(), name }] });
+      },
+      renameCaptainGroup: (oldName, newName) => {
+        const name = normalizeCaptainGroup(newName);
+        const groups = captainGroups(get());
+        const target = groups.find((g) => g.name === oldName);
+        if (
+          !target ||
+          !name ||
+          name === oldName ||
+          groups.some((g) => g !== target && g.name.toLowerCase() === name.toLowerCase())
+        )
+          return;
+        moveGroupMembers(
+          oldName,
+          name,
+          groups.map((g) =>
+            g === target ? { ...g, id: g.id.startsWith("server:") ? makeId() : g.id, name } : g,
+          ),
+        );
+      },
+      deleteCaptainGroup: (name) => {
+        moveGroupMembers(
+          name,
+          null,
+          captainGroups(get()).filter((g) => g.name !== name),
+        );
+      },
+      toggleCaptainGroupCollapsed: (name) => {
+        set({
+          groups: captainGroups(get()).map((g) =>
+            g.name === name ? { ...g, collapsed: !g.collapsed } : g,
+          ),
+        });
+      },
+      moveCaptainToGroup: (id, raw) => {
+        const profile = get().profiles.find((p) => p.id === id);
+        const name = normalizeCaptainGroup(raw);
+        const group =
+          captainGroups(get()).find((g) => g.name.toLowerCase() === name?.toLowerCase())?.name ??
+          name;
+        if (profile && (profile.group ?? null) !== group) get().updateCaptain(id, { group });
       },
       setCaptainLocalNotes: (id, notes) => {
         const updatedAt = nowIso();
@@ -1132,6 +1232,7 @@ export const useCaptainStore = create<CaptainStoreState>()(
       storage: createJSONStorage<CaptainPersistedState>(() => captainStorage),
       partialize: (state) => ({
         profiles: state.profiles,
+        groups: state.groups,
       }),
       migrate: (persisted, _version) => {
         if (persisted && typeof persisted === "object" && "profiles" in persisted) {
@@ -1163,17 +1264,20 @@ export function getCaptainProfile(
 function applyLiveCaptainSnapshot(
   serverProfiles: ReadonlyArray<CaptainProfile>,
   markHydrated: boolean,
+  groups?: CaptainGroupMeta[],
 ): void {
   const state = useCaptainStore.getState();
   const profiles = sortProfiles(mergeHydratedProfiles(serverProfiles, state.profiles));
   hydrateRetryCount = 0;
   clearHydrateRetryTimer();
   if (
+    (groups && !sameJsonValue(state.groups, groups)) ||
     !shallowEqualProfiles(state.profiles, profiles) ||
     (markHydrated && !state.hydrated)
   ) {
     useCaptainStore.setState({
       profiles,
+      ...(groups ? { groups } : {}),
       ...(markHydrated ? { hydrated: true } : {}),
     });
   }
@@ -1233,7 +1337,7 @@ function applyCaptainServerEvent(event: CaptainServerEvent): void {
   applyLiveCaptainChange(event);
 }
 
-function parseStoredCaptainProfiles(raw: string | null): ReadonlyArray<CaptainProfile> | null {
+function parseStoredCaptains(raw: string | null): CaptainPersistedState | null {
   if (typeof raw !== "string" || raw.length === 0) return null;
   let parsed: unknown;
   try {
@@ -1244,14 +1348,19 @@ function parseStoredCaptainProfiles(raw: string | null): ReadonlyArray<CaptainPr
   if (!parsed || typeof parsed !== "object") return null;
   const root = parsed as Record<string, unknown>;
   const state =
-    root.state && typeof root.state === "object"
-      ? (root.state as Record<string, unknown>)
-      : root;
+    root.state && typeof root.state === "object" ? (root.state as Record<string, unknown>) : root;
   const rawProfiles = Array.isArray(state) ? state : state.profiles;
   if (!Array.isArray(rawProfiles)) return null;
-  return rawProfiles
+  const groups = Array.isArray(state.groups)
+    ? state.groups.filter(
+        (g): g is CaptainGroupMeta =>
+          !!g && typeof g.id === "string" && typeof g.name === "string" && !!g.name.trim(),
+      )
+    : [];
+  const profiles = rawProfiles
     .map((entry, index) => normalizeCaptainProfile(entry, index))
     .filter((entry): entry is CaptainProfile => entry !== null);
+  return { profiles, groups };
 }
 
 /**
@@ -1266,9 +1375,9 @@ export function startCaptainLiveSync(): () => void {
   );
   const handleStorage = (event: StorageEvent) => {
     if (event.key !== null && event.key !== CAPTAINS_STORAGE_KEY) return;
-    const profiles = parseStoredCaptainProfiles(event.newValue);
-    if (profiles === null) return;
-    applyLiveCaptainSnapshot(profiles, false);
+    const stored = parseStoredCaptains(event.newValue);
+    if (stored === null) return;
+    applyLiveCaptainSnapshot(stored.profiles, false, stored.groups);
   };
   const hasWindow =
     typeof window !== "undefined" && typeof window.addEventListener === "function";

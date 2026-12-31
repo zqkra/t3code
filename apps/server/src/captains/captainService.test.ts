@@ -1887,6 +1887,41 @@ describe("captain registry", () => {
       registry.reactor.dispose();
     }
   });
+
+  it("persists captain sidebar group and reorder across restarts and clears group on null", async () => {
+    const stateDir = makeTempDir("captains-group-order-");
+    const botsRoot = makeTempDir("captains-group-order-bots-");
+    const first = new CaptainRegistry({ stateDir, botsRoot, schedule: () => () => {} });
+    try {
+      const alpha = await first.create({ name: "Alpha", group: "  Product  ", order: 2 });
+      const beta = await first.create({ name: "Beta", order: 1 });
+      expect(alpha.group).toBe("Product");
+      expect(beta.group).toBeUndefined();
+      expect(first.list().map((c) => c.name)).toEqual(["Beta", "Alpha"]);
+
+      await first.update(alpha.id, { order: 0, group: "Core" });
+      await first.update(beta.id, { order: 1, group: "Core" });
+      expect(first.list().map((c) => `${c.name}:${c.group}:${c.order}`)).toEqual([
+        "Alpha:Core:0",
+        "Beta:Core:1",
+      ]);
+
+      const cleared = await first.update(beta.id, { group: null });
+      expect(cleared.group).toBeUndefined();
+    } finally {
+      first.reactor.dispose();
+    }
+
+    const reloaded = new CaptainRegistry({ stateDir, botsRoot, schedule: () => () => {} });
+    try {
+      expect(reloaded.list().map((c) => `${c.name}:${c.group ?? "none"}:${c.order}`)).toEqual([
+        "Alpha:Core:0",
+        "Beta:none:1",
+      ]);
+    } finally {
+      reloaded.reactor.dispose();
+    }
+  });
 });
 
 function PathRegistry(stateDir: string): string {

@@ -5,7 +5,43 @@ import {
   type ThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
 import { resolveThreadActivityTimestamp } from "@t3tools/client-runtime/state/thread-sort";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import {
+  DndContext,
+  PointerSensor,
+  pointerWithin,
+  useDroppable,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from "@dnd-kit/core";
+import { restrictToVerticalAxis } from "@dnd-kit/modifiers";
+import {
+  SortableContext,
+  arrayMove,
+  useSortable,
+  verticalListSortingStrategy,
+} from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
+import {
+  CheckIcon,
+  ChevronRightIcon,
+  FolderIcon,
+  FolderOpenIcon,
+  FolderPlusIcon,
+  PencilIcon,
+  Trash2Icon,
+} from "lucide-react";
+import {
+  Menu,
+  MenuItem,
+  MenuPopup,
+  MenuSeparator,
+  MenuSub,
+  MenuSubPopup,
+  MenuSubTrigger,
+  MenuTrigger,
+} from "../components/ui/menu";
 
 import { resolveThreadLastVisitedAt } from "../components/Sidebar.logic";
 import { useUiStateStore } from "../uiStateStore";
@@ -28,13 +64,14 @@ import {
   resolveWorkerHumanRequest,
 } from "./captainCrewData";
 import {
+  captainGroups,
   hydrateCaptainStore,
   openCreateCaptainDialog,
   openEditCaptainDialog,
   useCaptainStore,
   useCaptains,
 } from "./captainStore";
-import type { CaptainProfile } from "./captainTypes";
+import type { CaptainGroupMeta, CaptainProfile } from "./captainTypes";
 import { CompanionAvatar, type CompanionAvatarStatus } from "./companionAvatars";
 
 type QuietThreadShell = ReturnType<typeof useQuietThreadShells>[number];
@@ -136,8 +173,211 @@ function RecoverBindings({
   return null;
 }
 
+type GroupEdit = { rename?: string; captainId?: string };
+
+function focusGroupInput(input: HTMLInputElement | null) {
+  input?.focus();
+  input?.select();
+}
+
+function GroupInput({
+  edit,
+  groups,
+  close,
+}: {
+  edit: GroupEdit;
+  groups: CaptainGroupMeta[];
+  close: () => void;
+}) {
+  return (
+    <div className="flex h-[34px] items-center gap-2 rounded-lg bg-sidebar-row-hover px-2">
+      <FolderIcon className="size-4 shrink-0 text-sidebar-muted-foreground" />
+      <input
+        ref={focusGroupInput}
+        className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+        aria-label={edit.rename ? "Rename group" : "New group name"}
+        maxLength={64}
+        placeholder="Group name"
+        defaultValue={edit.rename ?? ""}
+        onBlur={close}
+        onInput={(event) => event.currentTarget.setCustomValidity("")}
+        onKeyDown={(event) => {
+          event.stopPropagation();
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape") return close();
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          const name = event.currentTarget.value.trim();
+          const duplicate = groups.find((g) => g.name.toLowerCase() === name.toLowerCase());
+          if (!name || (duplicate && duplicate.name !== edit.rename && !edit.captainId)) {
+            event.currentTarget.setCustomValidity(
+              !name ? "Enter a group name" : "Group already exists",
+            );
+            event.currentTarget.reportValidity();
+            return;
+          }
+          const store = useCaptainStore.getState();
+          if (edit.rename) store.renameCaptainGroup(edit.rename, name);
+          else store.createCaptainGroup(name);
+          if (edit.captainId) store.moveCaptainToGroup(edit.captainId, name);
+          close();
+        }}
+      />
+    </div>
+  );
+}
+
+function RowMenu({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <Menu>
+      <MenuTrigger
+        aria-label={label}
+        title={label}
+        className="t3-captains-edit absolute end-1 grid size-7 place-items-center rounded-md"
+      >
+        <WorkspaceGlyph mark="more" />
+      </MenuTrigger>
+      <MenuPopup align="end" finalFocus={false}>
+        {children}
+      </MenuPopup>
+    </Menu>
+  );
+}
+
+function GroupTarget({ group, children }: { group: CaptainGroupMeta | null; children: ReactNode }) {
+  const { setNodeRef, isOver } = useDroppable({
+    id: group ? "folder:" + group.id : "ungrouped",
+    data: { group: group?.name ?? null },
+  });
+  return (
+    <div
+      ref={setNodeRef}
+      data-sidebar-row={group?.id}
+      data-drop={isOver}
+      className="t3-captains-folder relative flex h-8 items-center rounded-lg text-sidebar-muted-foreground hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover"
+    >
+      {children}
+    </div>
+  );
+}
+
+function SortableCaptain({
+  captain,
+  groups,
+  active,
+  opening,
+  open,
+  createGroup,
+  children,
+}: {
+  captain: CaptainProfile;
+  groups: CaptainGroupMeta[];
+  active: boolean;
+  opening: boolean;
+  open: () => void;
+  createGroup: () => void;
+  children: ReactNode;
+}) {
+  const {
+    setNodeRef,
+    listeners,
+    transform,
+    transition,
+    isDragging,
+    isOver,
+    active: drag,
+  } = useSortable({
+    id: "captain:" + captain.id,
+    data: { captainId: captain.id, group: captain.group ?? null },
+  });
+  const move = (name: string | null) =>
+    useCaptainStore.getState().moveCaptainToGroup(captain.id, name);
+  return (
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      data-sidebar-row={"captain-" + captain.id}
+      data-dragging={isDragging}
+      data-drop={isOver && !isDragging && drag?.data.current?.group !== (captain.group ?? null)}
+      aria-current={active ? "page" : undefined}
+      className={cn(
+        "group/captain t3-captains-sortable relative flex h-[34px] items-center rounded-lg",
+        active
+          ? "bg-sidebar-row-active"
+          : "hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover",
+      )}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        event.currentTarget.querySelector<HTMLButtonElement>(".t3-captains-edit")?.click();
+      }}
+    >
+      <button
+        {...listeners}
+        type="button"
+        onClick={open}
+        aria-busy={opening}
+        aria-current={active ? "page" : undefined}
+        className={cn(
+          "flex size-full min-w-0 items-center gap-2.5 rounded-lg pe-2 text-start text-sm outline-offset-[-2px]",
+          captain.group ? "ps-7" : "ps-2",
+        )}
+      >
+        {children}
+      </button>
+      <RowMenu label={"Options for " + captain.name}>
+        <MenuItem onClick={() => openEditCaptainDialog(captain.id)}>
+          <PencilIcon />
+          Edit Captain
+        </MenuItem>
+        <MenuSub>
+          <MenuSubTrigger>
+            <FolderIcon />
+            Move to group
+          </MenuSubTrigger>
+          <MenuSubPopup>
+            {groups.map((group) => (
+              <MenuItem key={group.id} onClick={() => move(group.name)}>
+                <span className="max-w-48 truncate">{group.name}</span>
+                {group.name.toLowerCase() === captain.group?.toLowerCase() && (
+                  <CheckIcon className="ms-auto" />
+                )}
+              </MenuItem>
+            ))}
+            {captain.group && <MenuItem onClick={() => move(null)}>Remove from group</MenuItem>}
+            {groups.length > 0 && <MenuSeparator />}
+            <MenuItem onClick={createGroup}>
+              <FolderPlusIcon />
+              New group…
+            </MenuItem>
+          </MenuSubPopup>
+        </MenuSub>
+      </RowMenu>
+    </div>
+  );
+}
+
 export function SidebarCaptainsSection() {
   const captains = useCaptains();
+  const metadata = useCaptainStore((state) => state.groups);
+  const groups = captainGroups({ profiles: captains, groups: metadata });
+  const membersByGroup = Map.groupBy(captains, (p) => p.group?.toLowerCase() || null);
+  const [editing, setEditing] = useState<GroupEdit | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+  function finishDrag({ active, over }: DragEndEvent) {
+    setDragging(false);
+    if (!over || active.id === over.id) return;
+    const id = active.data.current?.captainId;
+    const target = over.data.current?.captainId;
+    const group = over.data.current?.group ?? null;
+    const ids = captains.map((p) => p.id);
+    const from = ids.indexOf(id);
+    if (from < 0) return;
+    const to = target ? ids.indexOf(target) : ids.length - 1;
+    if (to < 0) return;
+    useCaptainStore.getState().reorderCaptains(arrayMove(ids, from, to), { [id]: group });
+  }
   const hydrated = useCaptainStore((state) => state.hydrated);
   const route = useThreadRouteTarget();
   const currentDraft = route?.kind === "draft" ? route.draftId : null;
@@ -300,6 +540,83 @@ export function SidebarCaptainsSection() {
     }
   }
 
+  function renderRows(members: readonly CaptainProfile[]) {
+    return (
+      <SortableContext
+        items={members.map((p) => "captain:" + p.id)}
+        strategy={verticalListSortingStrategy}
+      >
+        {members.map((captain) => {
+          const active =
+            (!!currentThread &&
+              currentThread === captain.coordinatorThreadId &&
+              (route?.kind === "draft" ||
+                !captain.environmentId ||
+                route?.threadRef.environmentId === captain.environmentId)) ||
+            (!!currentDraft && currentDraft === captain.draftId);
+          const { status, running, indicator, unread, concurrentWork, updatedAt } = statuses.get(
+            captain.id,
+          )!;
+          return (
+            <SortableCaptain
+              key={captain.id}
+              captain={captain}
+              groups={groups}
+              active={active}
+              opening={opening === captain.id}
+              open={() => void open(captain)}
+              createGroup={() => setEditing({ captainId: captain.id })}
+            >
+              <CompanionAvatar
+                face={captain.face}
+                appearance={captain.appearance}
+                size={20}
+                status={status}
+              />
+              <span className="truncate" dir="auto" title={captain.name}>
+                {captain.name}
+              </span>
+              {indicator || unread ? (
+                <span className="t3-captains-activity ms-auto shrink-0">
+                  {running > 0 ? (
+                    <span
+                      aria-hidden="true"
+                      className="text-xs tabular-nums text-sidebar-muted-foreground"
+                    >
+                      {running}
+                    </span>
+                  ) : null}
+                  {concurrentWork && <CaptainIndicator status="working" />}
+                  {indicator ? (
+                    <CaptainIndicator
+                      status={indicator}
+                      label={
+                        indicator === "working"
+                          ? [active && action, running && running + " running"]
+                              .filter(Boolean)
+                              .join(", ")
+                          : undefined
+                      }
+                    />
+                  ) : (
+                    <CaptainIndicator status="ready" label="Unread completion" />
+                  )}
+                </span>
+              ) : (
+                <span
+                  aria-hidden="true"
+                  className="ms-auto min-w-6 shrink-0 text-end text-xs tabular-nums text-sidebar-muted-foreground group-focus-within/captain:opacity-0 group-hover/captain:opacity-0 pointer-coarse:opacity-0"
+                >
+                  {updatedAt && <RelativeTimeLabel timestamp={updatedAt} />}
+                </span>
+              )}
+            </SortableCaptain>
+          );
+        })}
+      </SortableContext>
+    );
+  }
+
   return (
     <section data-captains="" aria-label="Captains" className="t3-captains-section min-w-0">
       {unbound.length > 0 && <RecoverBindings captains={unbound} byId={index.byId} />}
@@ -307,7 +624,16 @@ export function SidebarCaptainsSection() {
         <h2 className="px-2 text-[0.9375rem] font-[590] tracking-[-0.015em] text-sidebar-foreground">
           Captains
         </h2>
-        <div>
+        <div className="flex items-center">
+          <button
+            type="button"
+            aria-label="New group"
+            title="New group"
+            className="grid place-items-center rounded-lg hover:bg-sidebar-row-hover hover:text-sidebar-foreground"
+            onClick={() => setEditing({})}
+          >
+            <FolderPlusIcon />
+          </button>
           <button
             type="button"
             aria-label="New Captain"
@@ -323,6 +649,7 @@ export function SidebarCaptainsSection() {
       <div
         className="t3-captains-sidebar min-h-[34px] max-h-[38dvh] overflow-y-auto overscroll-contain"
         onKeyDown={(event) => {
+          if (!event.currentTarget.contains(event.target as Node)) return;
           if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
           if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
           const rows = Array.from(event.currentTarget.querySelectorAll("[data-sidebar-row]"));
@@ -334,7 +661,7 @@ export function SidebarCaptainsSection() {
           rows[(current + step + rows.length) % rows.length]?.querySelector("button")?.focus();
         }}
       >
-        {hydrated && !captains.length && (
+        {hydrated && !captains.length && !groups.length && !editing && (
           <button
             type="button"
             onClick={openCreateCaptainDialog}
@@ -344,98 +671,77 @@ export function SidebarCaptainsSection() {
             <span className="text-xs">{shortcut}</span>
           </button>
         )}
-        {captains.map((captain) => {
-          const active =
-            (!!currentThread &&
-              currentThread === captain.coordinatorThreadId &&
-              (route?.kind === "draft" ||
-                !captain.environmentId ||
-                route?.threadRef.environmentId === captain.environmentId)) ||
-            (!!currentDraft && currentDraft === captain.draftId);
-          const { status, running, indicator, unread, concurrentWork, updatedAt } = statuses.get(
-            captain.id,
-          )!;
-          const edit = () => openEditCaptainDialog(captain.id);
-          return (
-            <div
-              key={captain.id}
-              data-sidebar-row={"captain-" + captain.id}
-              aria-current={active ? "page" : undefined}
-              className={cn(
-                "group/captain relative flex h-[34px] items-center rounded-lg",
-                active
-                  ? "bg-sidebar-row-active"
-                  : "hover:bg-sidebar-row-hover focus-within:bg-sidebar-row-hover",
-              )}
-              onContextMenu={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                edit();
-              }}
-            >
-              <button
-                type="button"
-                onClick={() => void open(captain)}
-                aria-busy={opening === captain.id}
-                aria-current={active ? "page" : undefined}
-                className="flex size-full min-w-0 items-center gap-2.5 rounded-lg ps-2 pe-2 text-start text-sm outline-offset-[-2px]"
-              >
-                <CompanionAvatar
-                  face={captain.face}
-                  appearance={captain.appearance}
-                  size={20}
-                  status={status}
-                />
-                <span className="truncate" dir="auto" title={captain.name}>
-                  {captain.name}
-                </span>
-                {indicator || unread ? (
-                  <span className="t3-captains-activity ms-auto shrink-0">
-                    {running > 0 ? (
-                      <span
-                        aria-hidden="true"
-                        className="text-xs tabular-nums text-sidebar-muted-foreground"
-                      >
-                        {running}
-                      </span>
-                    ) : null}
-                    {concurrentWork && <CaptainIndicator status="working" />}
-                    {indicator ? (
-                      <CaptainIndicator
-                        status={indicator}
-                        label={
-                          indicator === "working"
-                            ? [active && action, running && running + " running"]
-                                .filter(Boolean)
-                                .join(", ")
-                            : undefined
-                        }
-                      />
-                    ) : (
-                      <CaptainIndicator status="ready" label="Unread completion" />
-                    )}
-                  </span>
+        <DndContext
+          sensors={sensors}
+          modifiers={[restrictToVerticalAxis]}
+          collisionDetection={pointerWithin}
+          onDragStart={() => setDragging(true)}
+          onDragCancel={() => setDragging(false)}
+          onDragEnd={finishDrag}
+        >
+          {editing && !editing.rename && (
+            <GroupInput edit={editing} groups={groups} close={() => setEditing(null)} />
+          )}
+          {groups.map((group) => {
+            const members = membersByGroup.get(group.name.toLowerCase()) ?? [];
+            const states = members.map((p) => statuses.get(p.id)!);
+            const attention = states.find((s) => s.status === "attention")?.indicator;
+            const working = states.some((s) => s.status === "working" || s.concurrentWork);
+            const Folder = group.collapsed ? FolderIcon : FolderOpenIcon;
+            return (
+              <div key={group.id}>
+                {editing?.rename === group.name ? (
+                  <GroupInput edit={editing} groups={groups} close={() => setEditing(null)} />
                 ) : (
-                  <span
-                    aria-hidden="true"
-                    className="ms-auto min-w-6 shrink-0 text-end text-xs tabular-nums text-sidebar-muted-foreground group-focus-within/captain:opacity-0 group-hover/captain:opacity-0 pointer-coarse:opacity-0"
-                  >
-                    {updatedAt && <RelativeTimeLabel timestamp={updatedAt} />}
-                  </span>
+                  <GroupTarget group={group}>
+                    <button
+                      type="button"
+                      aria-expanded={!group.collapsed}
+                      onClick={() =>
+                        useCaptainStore.getState().toggleCaptainGroupCollapsed(group.name)
+                      }
+                      className="flex size-full min-w-0 items-center gap-1.5 rounded-lg ps-2 pe-2 text-sm"
+                    >
+                      <ChevronRightIcon className="size-3 shrink-0" />
+                      <Folder className="size-4 shrink-0" />
+                      <span
+                        className="truncate font-medium text-sidebar-foreground"
+                        title={group.name}
+                      >
+                        {group.name}
+                      </span>
+                      <span className="t3-captains-activity ms-auto shrink-0 text-xs tabular-nums">
+                        {group.collapsed && working && <CaptainIndicator status="working" />}
+                        {group.collapsed && attention && <CaptainIndicator status={attention} />}
+                        {members.length}
+                      </span>
+                    </button>
+                    <RowMenu label={"Options for " + group.name}>
+                      <MenuItem onClick={() => setEditing({ rename: group.name })}>
+                        <PencilIcon />
+                        Rename group
+                      </MenuItem>
+                      <MenuItem
+                        variant="destructive"
+                        onClick={() => useCaptainStore.getState().deleteCaptainGroup(group.name)}
+                      >
+                        <Trash2Icon />
+                        Delete group
+                      </MenuItem>
+                    </RowMenu>
+                  </GroupTarget>
                 )}
-              </button>
-              <button
-                type="button"
-                aria-label={"Edit " + captain.name}
-                title="Edit Captain"
-                onClick={edit}
-                className="t3-captains-edit absolute end-1 grid size-7 place-items-center rounded-md"
-              >
-                <WorkspaceGlyph mark="more" />
-              </button>
-            </div>
-          );
-        })}
+                {!group.collapsed && renderRows(members)}
+              </div>
+            );
+          })}
+          {renderRows(membersByGroup.get(null) ?? [])}
+          {dragging && groups.length > 0 && (
+            <GroupTarget group={null}>
+              <span className="px-2 text-xs">Ungrouped</span>
+            </GroupTarget>
+          )}
+        </DndContext>
       </div>
       <CaptainStudioDialog />
     </section>

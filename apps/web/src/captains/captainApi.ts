@@ -12,6 +12,7 @@ import type {
 import {
   defaultCaptainAppearance,
   normalizeCaptainAppearance,
+  normalizeCaptainGroup,
 } from "./captainTypes";
 
 export interface CaptainApiOptions {
@@ -315,6 +316,7 @@ export function normalizeCaptainProfile(raw: unknown, index = 0): CaptainProfile
       typeof value.coordinatorThreadId === "string" ? value.coordinatorThreadId : "",
     draftId: typeof value.draftId === "string" ? value.draftId : "",
     internalThreadIds,
+    group: normalizeCaptainGroup(value.group),
     order: typeof value.order === "number" && Number.isFinite(value.order) ? value.order : index,
     createdAt,
     updatedAt,

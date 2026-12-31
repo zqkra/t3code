@@ -177,6 +177,14 @@ const normalizeColorId = (raw: string | undefined): string => {
   return `captain-${NodeCrypto.randomUUID().slice(0, 8)}`;
 };
 
+const normalizeCaptainGroup = (value: unknown): string | null | undefined => {
+  if (value === null) return null;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return null;
+  return trimmed.slice(0, 64);
+};
+
 const HEX_COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 const normalizeCaptainAppearance = (value: unknown): CaptainAppearance => {
@@ -304,6 +312,7 @@ export class CaptainRegistry {
     const detachedThreadIds = normalizeStringArray(raw.detachedThreadIds);
     const archivedCoordinatorIds = normalizeStringArray(raw.archivedCoordinatorIds);
     const order = typeof raw.order === "number" && Number.isFinite(raw.order) ? raw.order : 0;
+    const group = normalizeCaptainGroup(raw.group);
     const role = typeof raw.role === "string" && raw.role.trim().length > 0 ? raw.role.trim() : undefined;
     const face = typeof raw.face === "number" && Number.isFinite(raw.face) ? raw.face : undefined;
     const environmentId = typeof raw.environmentId === "string" ? raw.environmentId : undefined;
@@ -341,6 +350,7 @@ export class CaptainRegistry {
       ...(localNotes === undefined ? {} : { localNotes }),
       ...(learnedLessons === undefined ? {} : { learnedLessons }),
       ...(reactions === undefined ? {} : { reactions }),
+      ...(typeof group === "string" ? { group } : {}),
       order,
       folderPath,
       createdAt,
@@ -583,6 +593,10 @@ export class CaptainRegistry {
             return lessons === undefined ? {} : { learnedLessons: lessons };
           })()),
       ...(Array.isArray(input.reactions) ? { reactions: input.reactions.filter(isRecord) } : {}),
+      ...(() => {
+        const group = normalizeCaptainGroup(input.group);
+        return typeof group === "string" ? { group } : {};
+      })(),
       order,
       folderPath,
       createdAt: now,
@@ -693,6 +707,15 @@ export class CaptainRegistry {
           defaultModelSelection: resolved,
           model: resolved,
         };
+      }
+    }
+    if (hasOwn(patch, "group")) {
+      const group = normalizeCaptainGroup(patch.group);
+      if (group === null) {
+        const { group: _removed, ...rest } = next;
+        next = rest;
+      } else if (typeof group === "string") {
+        next = { ...next, group };
       }
     }
     if (hasOwn(patch, "order") && typeof patch.order === "number" && Number.isFinite(patch.order)) {

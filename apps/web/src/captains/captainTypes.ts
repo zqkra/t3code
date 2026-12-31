@@ -45,7 +45,18 @@ export interface CaptainReaction {
   readonly createdAt: number;
 }
 
+export function normalizeCaptainGroup(value: unknown): string | null {
+  return typeof value === "string" ? value.trim().slice(0, 64) || null : null;
+}
+
+export interface CaptainGroupMeta {
+  readonly id: string;
+  readonly name: string;
+  readonly collapsed?: boolean;
+}
+
 export interface CaptainProfile {
+  readonly group?: string | null | undefined;
   readonly id: string;
   readonly name: string;
   readonly face: number;

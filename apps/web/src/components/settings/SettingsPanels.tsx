@@ -1,3 +1,4 @@
+import { LayoutModePicker } from "../layout/LayoutModePicker";
 import { scopedIdleCompaction } from "@t3tools/client-runtime/provider-advanced";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -890,6 +891,7 @@ export function GeneralSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      <LayoutModePicker />
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
         <SettingsRow

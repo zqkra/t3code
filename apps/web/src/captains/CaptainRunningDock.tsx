@@ -10,6 +10,7 @@ import { ShellCommandBlock } from "../components/chat/ShellCommandBlock";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import { LaptopIcon, ServerIcon } from "lucide-react";
 import { useRef, useState } from "react";
 import { AgentElapsed } from "../components/chat/AgentElapsed";
 import { toastManager } from "../components/ui/toast";
@@ -387,7 +388,16 @@ function WorkerLink({
       {row.modelLabel || row.machineLabel ? (
         <span className="t3-captains-meta">
           {row.modelLabel ? <span>{row.modelLabel}</span> : null}
-          {row.machineLabel ? <span>{row.machineLabel}</span> : null}
+          {row.machineLabel ? (
+            <span className="t3-captains-machine" title={row.machineLabel}>
+              {row.kind === "remote" ? (
+                <ServerIcon size={12} aria-hidden />
+              ) : (
+                <LaptopIcon size={12} aria-hidden />
+              )}
+              <span className="truncate">{row.machineLabel}</span>
+            </span>
+          ) : null}
         </span>
       ) : null}
       {row.startedAtMs !== null &&

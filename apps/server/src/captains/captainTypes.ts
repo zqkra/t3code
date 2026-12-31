@@ -40,6 +40,7 @@ export interface Captain {
   readonly localNotes?: string;
   readonly learnedLessons?: ReadonlyArray<LearnedLesson>;
   readonly reactions?: ReadonlyArray<Record<string, unknown>>;
+  readonly group?: string | null;
   readonly order: number;
   readonly folderPath: string;
   readonly createdAt: string;
@@ -66,6 +67,7 @@ export interface CreateCaptainInput {
   readonly localNotes?: string;
   readonly learnedLessons?: ReadonlyArray<LearnedLesson>;
   readonly reactions?: ReadonlyArray<Record<string, unknown>>;
+  readonly group?: string | null;
   readonly order?: number;
 }
 
@@ -88,6 +90,7 @@ export interface UpdateCaptainPatch {
   readonly localNotes?: string;
   readonly learnedLessons?: ReadonlyArray<LearnedLesson>;
   readonly reactions?: ReadonlyArray<Record<string, unknown>>;
+  readonly group?: string | null;
   readonly order?: number;
 }
 

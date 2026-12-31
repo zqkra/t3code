@@ -60,6 +60,7 @@ import {
   EraserIcon,
   GitForkIcon,
   MessageSquareIcon,
+  ServerIcon,
 } from "lucide-react";
 
 import { Spinner } from "../ui/spinner";
@@ -676,8 +677,12 @@ function SubagentTimelineLink(props: {
           {props.title}
         </span>
         {remote !== undefined ? (
-          <span className="max-w-1/3 truncate text-muted-foreground">
-            {gt`on ${{ environment: remote.label }}`}
+          <span
+            className="inline-flex min-w-0 max-w-1/3 items-center gap-1 text-muted-foreground"
+            title={remote.label}
+          >
+            <ServerIcon aria-hidden="true" className="size-3 shrink-0" />
+            <span className="truncate">{remote.label}</span>
           </span>
         ) : null}
         {attention ? (

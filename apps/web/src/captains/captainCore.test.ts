@@ -52,6 +52,7 @@ import {
 import {
   adoptInternalThreads,
   attachInternalThread,
+  captainGroups,
   captainStorageSnapshot,
   collectCaptainInternalThreadKeys,
   collectCaptainOwnedThreadKeys,
@@ -146,6 +147,7 @@ beforeEach(() => {
   resetCaptainStoreMemory();
   useCaptainStore.setState({
     profiles: [],
+    groups: [],
     hydrated: true,
     studioDialog: { open: false, mode: "create", captainId: null },
     contextByCaptainId: {},
@@ -2029,5 +2031,80 @@ describe("CaptainQueuedMessages outline safety", () => {
     );
     expect(visible.map((entry) => entry.text)).toEqual(["First follow-up", "Guest bubble"]);
     expect(selectCaptainQueuedRuns(null)).toEqual([]);
+  });
+});
+
+describe("Captain folders", () => {
+  it("normalizes server groups and discovers folders without local metadata", () => {
+    const profile = normalizeCaptainProfile(makeProfile({ group: "  Infra " }))!;
+    expect(profile.group).toBe("Infra");
+    expect(normalizeCaptainProfile(makeProfile({ group: "  " }))?.group).toBeNull();
+    useCaptainStore.getState().replaceProfiles([profile]);
+    expect(captainGroups(useCaptainStore.getState())).toMatchObject([{ name: "Infra" }]);
+  });
+
+  it("reorders and moves together, patching only changed profiles", async () => {
+    const store = useCaptainStore.getState();
+    store.replaceProfiles(["a", "b", "c"].map((id, order) => makeProfile({ id, order })));
+    store.reorderCaptains(["b", "a", "c"], { b: "Infra" });
+    expect(
+      useCaptainStore.getState().profiles.map((p) => [p.id, p.order, p.group ?? null]),
+    ).toEqual([
+      ["b", 0, "Infra"],
+      ["a", 1, null],
+      ["c", 2, null],
+    ]);
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(2));
+    expect(
+      mockFetch.mock.calls.map(([url, init]) => [
+        String(url).split("/").pop(),
+        init.method,
+        JSON.parse(init.body),
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        ["b", "PATCH", expect.objectContaining({ order: 0, group: "Infra" })],
+        ["a", "PATCH", expect.objectContaining({ order: 1 })],
+      ]),
+    );
+  });
+
+  it("persists empty folders and collapse state, ignoring duplicate names", () => {
+    const store = useCaptainStore.getState();
+    store.createCaptainGroup("  Design ");
+    store.createCaptainGroup("design");
+    store.toggleCaptainGroupCollapsed("Design");
+    expect(JSON.parse(captainStorageSnapshot()!).state.groups).toMatchObject([
+      { name: "Design", collapsed: true },
+    ]);
+    store.toggleCaptainGroupCollapsed("Design");
+    expect(useCaptainStore.getState().groups[0]?.collapsed).toBe(false);
+  });
+
+  it("moves members, renames their folder and ungroups without deleting them", async () => {
+    const store = useCaptainStore.getState();
+    store.replaceProfiles([makeProfile({ id: "a" }), makeProfile({ id: "b", order: 1 })]);
+    store.createCaptainGroup("Tools");
+    store.moveCaptainToGroup("a", "Tools");
+    store.moveCaptainToGroup("b", "Tools");
+    store.renameCaptainGroup("Tools", " Platform ");
+    expect(useCaptainStore.getState().profiles.map((p) => p.group)).toEqual([
+      "Platform",
+      "Platform",
+    ]);
+    store.deleteCaptainGroup("Platform");
+    expect(captainGroups(useCaptainStore.getState())).toEqual([]);
+    expect(useCaptainStore.getState().profiles.map((p) => [p.id, p.group])).toEqual([
+      ["a", null],
+      ["b", null],
+    ]);
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(6));
+    for (const id of ["a", "b"]) {
+      expect(
+        mockFetch.mock.calls
+          .filter(([url]) => String(url).endsWith("/" + id))
+          .map(([, init]) => JSON.parse(init.body).group),
+      ).toEqual(["Tools", "Platform", null]);
+    }
   });
 });
