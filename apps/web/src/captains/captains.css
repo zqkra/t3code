@@ -97,54 +97,6 @@
   max-width: var(--chat-content-max-width);
   margin-inline: auto;
   margin-block-end: 6px;
-  padding: 4px;
-  border-radius: 1rem;
-  --chat-composer-glass-surface: var(--card);
-  --chat-composer-outline: rgb(0 0 0 / 8%);
-  --chat-composer-contrast-outline: color-mix(
-    in srgb,
-    var(--chat-composer-outline),
-    var(--foreground) var(--appearance-contrast-border-boost)
-  );
-  background: var(--chat-composer-glass-surface);
-  outline: 1px solid var(--chat-composer-contrast-outline);
-  outline-offset: -1px;
-
-  @supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-    background: color-mix(
-      in oklab,
-      var(--chat-composer-glass-surface) var(--glass-opacity),
-      transparent
-    );
-  }
-
-  @variant dark {
-    --chat-composer-glass-surface: var(--surface-raised);
-    --chat-composer-outline: color-mix(in srgb, var(--color-white) 5%, transparent);
-    --chat-composer-highlight: rgb(255 255 255 / 3%);
-    box-shadow: inset 0 1px var(--chat-composer-highlight);
-  }
-
-  html[data-theme-id] & {
-    --chat-composer-glass-surface: var(--app-theme-surface-raised);
-    --chat-composer-outline: var(--app-theme-toolbar-border);
-  }
-
-  @variant dark {
-    html[data-theme-id]:not([data-theme-id="t3-chat"]) & {
-      --chat-composer-highlight: color-mix(in srgb, var(--app-theme-input) 12%, transparent);
-      --chat-composer-outline: color-mix(in srgb, var(--app-theme-input) 30%, var(--background));
-    }
-
-    html[data-theme-id="t3-chat"] & {
-      --chat-composer-highlight: color-mix(in srgb, #432d48 12%, transparent);
-      --chat-composer-outline: #241e28;
-    }
-  }
-
-  & button {
-    border-radius: 8px;
-  }
   scrollbar-width: thin;
   max-height: 36dvh;
   overflow-y: auto;
@@ -174,8 +126,8 @@
 
   & .t3-captains-disclosure {
     flex: none;
-    min-height: 32px;
-    padding-inline: 10px;
+    min-height: 30px;
+    padding-inline: 6px;
     white-space: nowrap;
   }
 
@@ -187,8 +139,8 @@
   & .t3-captains-row {
     flex: 1;
     justify-content: flex-start;
-    height: 32px;
-    padding-inline: 10px;
+    height: 30px;
+    padding-inline: 6px;
     gap: 8px;
     white-space: nowrap;
   }
@@ -209,13 +161,16 @@
     display: inline-flex;
     align-items: center;
     min-width: 0;
-    height: 22px;
-    gap: 5px;
+    height: 20px;
+    gap: 4px;
     padding-inline: 6px;
-    border: 1px solid var(--cf-wash);
-    border-radius: var(--radius-md);
-    background: var(--cf-wash);
-    color: color-mix(in srgb, var(--foreground) 74%, transparent);
+    border: 1px solid color-mix(in srgb, var(--foreground) 9%, transparent);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--foreground) 5%, transparent);
+    color: color-mix(in srgb, var(--foreground) 78%, transparent);
+    font-size: 0.71875rem;
+    font-weight: 450;
+    line-height: 1;
   }
 
   & .t3-captains-machine-count {
@@ -249,8 +204,13 @@
   gap: 4px;
   min-height: 30px;
 
-  & .t3-captains-disclosure:first-child {
+  & .t3-captains-disclosure.t3-captains-row,
+  & .t3-captains-disclosure[aria-expanded="true"] {
     flex: 1;
+    gap: 8px;
+  }
+
+  & .t3-captains-disclosure:not([aria-expanded="true"]):not(.t3-captains-row) {
     gap: 8px;
   }
 
@@ -258,15 +218,14 @@
     display: inline-flex;
     align-items: center;
     min-width: 0;
-    gap: 8px;
-    margin-inline-end: auto;
+    gap: 6px;
   }
 
   & .t3-captains-summary-machines {
     display: inline-flex;
     align-items: center;
     min-width: 0;
-    gap: 6px;
+    gap: 5px;
   }
 
   &:has(.t3-captains-actions) {
@@ -350,10 +309,10 @@
 
     & .t3-captains-actions {
       position: absolute;
-      inset-inline-end: 6px;
+      inset-inline-end: 4px;
       padding: 0;
       border-radius: 6px;
-      background: var(--chat-composer-glass-surface);
+      background: var(--background);
     }
 
     &:not(:hover, :focus-within) .t3-captains-actions {

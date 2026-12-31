@@ -81,7 +81,7 @@ function Dock({ threadRef, captain, ...background }: DockProps & { captain: Capt
   const notes = captain.localNotes.trim();
   if (!notes && !coordinatorWork && !hasActivity) return null;
   return (
-    <div data-captains="" className="t3-captains-stack glass-backdrop">
+    <div data-captains="" className="t3-captains-stack">
       {notes ? (
         <div className="t3-captains-notes">
           <div>{notes}</div>
@@ -284,11 +284,9 @@ function Activity({
                   {runningCount > 0 ? (
                     <CaptainIndicator status={actionCount ? "action" : "working"} />
                   ) : null}
-                  {showCount ? (
-                    <span className="t3-captains-heading">{`${runningCount} running`}</span>
-                  ) : null}
+                  {showCount ? <span>{`${runningCount} running`}</span> : null}
                   {issueCount > 0 && !liveBlockers.length ? (
-                    <span className={runningCount ? "t3-captains-secondary" : "t3-captains-heading"}>
+                    <span className={runningCount ? "t3-captains-secondary" : undefined}>
                       {issues}
                     </span>
                   ) : null}
